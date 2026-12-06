@@ -3,7 +3,7 @@ use alloy_primitives::{Address, U256};
 use guillotine_rust::{
     Fork,
     tx::{Transaction, apply_cached},
-    vm::{Account, CodeCache, Env, World},
+    vm::{Account, CodeCache, Env, Tiering, World},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -85,7 +85,7 @@ impl Workload {
             blob_base_fee: U256::ONE,
             ..Env::default()
         };
-        let mut world = World::new();
+        let mut world = World::default();
         for a in &self.accounts {
             let mut state = Account {
                 balance: uint(&a.balance)?,
@@ -185,7 +185,11 @@ fn main() -> Result<()> {
     let opts = Options::parse()?;
     let workload: Workload = serde_json::from_slice(&fs::read(&opts.workload)?)?;
     let (fork, env, initial, tx) = workload.setup()?;
-    let mut cache = CodeCache::default();
+    // A warm sample models a node whose code cache is hot: the cache persists
+    // and analyzes code on its second entry. A cold sample starts from an
+    // empty cache with adaptive promotion, so every analysis it triggers is
+    // inside the timed interval.
+    let mut cache = CodeCache::with_tiering(Tiering::Eager);
     let mut sample = || -> Result<_> {
         let mut world = initial.clone();
         if opts.mode == "cold" {

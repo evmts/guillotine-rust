@@ -496,7 +496,7 @@ mod tests {
             coinbase: Address::from([3; 20]),
             ..Default::default()
         };
-        let mut state = World::from([(
+        let mut state = World::from_iter([(
             sender,
             Account {
                 balance: U256::from(1000000),
@@ -563,7 +563,7 @@ mod tests {
             gas_limit: 100000,
             ..Default::default()
         };
-        let mut state = World::from([
+        let mut state = World::from_iter([
             (
                 authority,
                 Account {
@@ -608,7 +608,7 @@ mod tests {
         tx.max_blob_fee = U256::from(5);
         tx.blob_hashes = vec![B256::from([1; 32])];
         let cap = 30000 + 5 * 131072;
-        let mut state = World::from([(
+        let mut state = World::from_iter([(
             sender,
             Account {
                 balance: U256::from(cap - 1),

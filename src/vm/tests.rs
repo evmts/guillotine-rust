@@ -1,7 +1,7 @@
 use super::*;
 
 fn execute(code: &[u8], fork: Fork, gas: u64, cache: &mut CodeCache) -> Outcome {
-    let mut world = World::new();
+    let mut world = World::default();
     let to = short_address(1111);
     world.insert(
         to,
@@ -75,7 +75,7 @@ fn fork_gates() {
 fn revert_restores_storage_balance_logs_and_refund() {
     let from = short_address(300);
     let to = short_address(301);
-    let mut world = World::new();
+    let mut world = World::default();
     world.insert(
         from,
         Account {
@@ -104,7 +104,7 @@ fn revert_restores_storage_balance_logs_and_refund() {
 fn initcode_collision_and_code_deposit() {
     let from = short_address(300);
     let to = create_address(from, 0);
-    let mut world = World::new();
+    let mut world = World::default();
     let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
     let init = [0x60, 42, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3];
     let out = vm.create(from, to, U256::ZERO, &init, 220);
@@ -126,7 +126,7 @@ fn call_depth_limit_is_independent_of_native_stack() {
         0x60, 32, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x30, 0x5a, 0x60, 64, 0x90, 0x03, 0xf1, 0x50,
         0x60, 0, 0x51, 0x60, 1, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
     ];
-    let mut world = World::new();
+    let mut world = World::default();
     world.insert(
         to,
         Account {
@@ -145,7 +145,7 @@ fn net_sstore_refunds_restore_original_and_stipend_cannot_write() {
     let to = short_address(1111);
     // Clear, restore nonzero original, and read the now-warm slot.
     let program = [0x5f, 0x5f, 0x55, 0x60, 42, 0x5f, 0x55, 0x5f, 0x54];
-    let mut world = World::new();
+    let mut world = World::default();
     world.insert(
         to,
         Account {
@@ -170,7 +170,7 @@ fn net_sstore_refunds_restore_original_and_stipend_cannot_write() {
 fn cache_replaces_same_length_code_at_same_address() {
     let address = short_address(1111);
     let install = |byte| Bytes::from(vec![0x60, byte, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3]);
-    let mut world = World::from([(
+    let mut world = World::from_iter([(
         address,
         Account {
             code: install(1),
@@ -204,4 +204,23 @@ fn long_verified_block_finishes_on_a_small_native_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn inline_call_results_do_not_disturb_tier_zero() {
+    // Call an empty account, call the identity precompile, then fail a
+    // CREATE for lack of balance. None of them enters a child frame.
+    let program = [
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x12, 0x34, 0x5a, 0xf1, // CALL 0x1234
+        0x5f, 0x5f, 0x5f, 0x5f, 0x60, 4, 0x5a, 0xfa, // STATICCALL identity
+        0x01, 0x5f, 0x5f, 0x60, 1, 0xf0, // CREATE with value 1
+        0x01, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3,
+    ];
+    for tiering in [Tiering::Adaptive, Tiering::FirstJump] {
+        let mut cache = CodeCache::with_tiering(tiering);
+        let first = execute(&program, Fork::Osaka, 100_000, &mut cache);
+        assert!(first.success);
+        assert_eq!(U256::from_be_slice(&first.output), U256::from(2));
+        assert_eq!(execute(&program, Fork::Osaka, 100_000, &mut cache), first);
+    }
 }

@@ -4,7 +4,7 @@ use guillotine_rust::{
     Fork,
     trie::{logs_hash, state_root},
     tx::{self, Transaction},
-    vm::{Account, CodeCache, Env, World},
+    vm::{Account, CodeCache, Env, Tiering, World},
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -216,17 +216,32 @@ enum Observed {
     Rejected(&'static str),
 }
 
+/// Every replay must reproduce the first pass, which must itself match the fixture.
 fn verify_replay(
     first: Result<Observed, String>,
-    replay: Result<Observed, String>,
+    replays: Vec<(&str, Result<Observed, String>)>,
 ) -> Result<(), String> {
-    match (first, replay) {
-        (Ok(first), Ok(replay)) if first == replay => Ok(()),
-        (Ok(_), Ok(_)) => Err("replay pass differs from first pass in execution status, gas, return data, or exception".into()),
-        (Err(first), Err(replay)) => Err(format!("first pass: {first}; replay pass: {replay}")),
-        (Err(first), Ok(_)) => Err(format!("first pass: {first}")),
-        (Ok(_), Err(replay)) => Err(format!("replay pass: {replay}")),
+    let first = match first {
+        Ok(observed) => observed,
+        Err(first) => {
+            let replay = replays
+                .into_iter()
+                .find_map(|(name, replay)| replay.err().map(|e| format!("; {name} pass: {e}")));
+            return Err(format!("first pass: {first}{}", replay.unwrap_or_default()));
+        }
+    };
+    for (name, replay) in replays {
+        match replay {
+            Ok(replay) if replay == first => (),
+            Ok(_) => {
+                return Err(format!(
+                    "{name} pass differs from first pass in execution status, gas, return data, or exception"
+                ));
+            }
+            Err(replay) => return Err(format!("{name} pass: {replay}")),
+        }
     }
+    Ok(())
 }
 
 fn execute(
@@ -239,21 +254,27 @@ fn execute(
 ) -> Result<(), String> {
     let bytes = hex_data(post.txbytes)?;
     let transaction = Transaction::decode(&bytes, fork, env.chain_id);
-    let mut cache = CodeCache::default();
-    let mut pass = || {
+    let pass = |cache: &mut CodeCache| {
         let mut world = initial.clone();
         let result = transaction
             .as_ref()
             .map_err(|e| *e)
-            .and_then(|tx| tx::apply_cached(fork, &mut world, env, tx, max_blobs, &mut cache));
+            .and_then(|tx| tx::apply_cached(fork, &mut world, env, tx, max_blobs, cache));
         check_post(&world, post, result)
     };
-    let first = pass();
-    if verify_tiers {
-        verify_replay(first, pass())
-    } else {
-        first.map(|_| ())
+    // The first pass starts in Tier 0 with adaptive promotion.
+    let mut cache = CodeCache::default();
+    let first = pass(&mut cache);
+    if !verify_tiers {
+        return first.map(|_| ());
     }
+    // Replaying with the same cache runs every re-entered contract in Tier 1.
+    cache.set_tiering(Tiering::Eager);
+    let scheduled = pass(&mut cache);
+    // A fresh cache that promotes at the first taken jump covers the
+    // mid-frame switch between tiers.
+    let switched = pass(&mut CodeCache::with_tiering(Tiering::FirstJump));
+    verify_replay(first, vec![("scheduled", scheduled), ("switched", switched)])
 }
 
 fn check_post(
@@ -495,14 +516,14 @@ mod tests {
                 output: vec![byte],
             })
         };
-        verify_replay(outcome(1), outcome(1)).unwrap();
+        verify_replay(outcome(1), vec![("replay", outcome(1))]).unwrap();
         assert!(
-            verify_replay(outcome(1), outcome(2))
+            verify_replay(outcome(1), vec![("replay", outcome(2))])
                 .unwrap_err()
                 .contains("replay pass")
         );
         assert!(
-            verify_replay(outcome(1), Err("wrong state root".into()))
+            verify_replay(outcome(1), vec![("replay", Err("wrong state root".into()))])
                 .unwrap_err()
                 .contains("replay pass: wrong state root")
         );

@@ -1,6 +1,7 @@
 //! Most transactions touch only a handful of storage slots and accounts. Keep
 //! the common entries inline, with a hash set for larger access lists.
-use std::{collections::HashSet, hash::Hash};
+use alloy_primitives::map::HashSet;
+use std::hash::Hash;
 
 pub(super) struct AccessSet<T: Copy + Default + Eq + Hash, const N: usize> {
     inline: [T; N],
@@ -12,11 +13,12 @@ impl<T: Copy + Default + Eq + Hash, const N: usize> Default for AccessSet<T, N> 
         Self {
             inline: [T::default(); N],
             len: 0,
-            spill: HashSet::new(),
+            spill: HashSet::default(),
         }
     }
 }
 impl<T: Copy + Default + Eq + Hash, const N: usize> AccessSet<T, N> {
+    #[inline]
     pub fn insert(&mut self, v: T) -> bool {
         if self.inline[..self.len].contains(&v) {
             return false;

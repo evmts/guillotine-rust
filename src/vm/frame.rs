@@ -1,4 +1,5 @@
-use super::analysis::{JumpMap, Schedule, immediate, push_len};
+use super::analysis::{ColdJumps, Schedule, Word, immediate, push_len};
+use super::stack::Stack;
 use super::*;
 use crate::word::{binary, ternary, unary};
 use std::ops::Range;
@@ -10,13 +11,25 @@ pub(super) struct Frame<'a> {
     code: Buffer<'a>,
     input: Buffer<'a>,
     pub(super) child: Option<(Invocation<'static>, Resume)>,
-    pub stack: Vec<U256>,
+    pub stack: Stack,
     pub memory: Vec<u8>,
     returned: Vec<u8>,
     pc: usize,
     gas: u64,
-    jumps: JumpMap,
+    jumps: ColdJumps,
+    /// Taken jumps left before Tier 0 hands this frame to Tier 1.
+    patience: u32,
+    /// Cache key of the code, absent for initcode.
+    source: Option<Address>,
     schedule: Option<Arc<Schedule>>,
+    // Borrowed from `schedule`, which the frame keeps alive.
+    items: *const Word,
+    jump_table: *const u32,
+    jump_len: usize,
+    immediates: *const U256,
+    /// Tier 1 cursor: the stream index at which to resume.
+    ip: u32,
+    pending: Option<Exit>,
 }
 fn addr(x: U256) -> Address {
     Address::from_slice(&x.to_be_bytes::<32>()[12..])
@@ -62,45 +75,68 @@ fn memory_region(
 
 impl<'a> Frame<'a> {
     pub fn new(
-        ctx: Context,
-        code: Buffer<'a>,
-        input: Buffer<'a>,
-        gas: u64,
-        mut stack: Vec<U256>,
+        invocation: Invocation<'a>,
+        stack: Stack,
         memory: Vec<u8>,
-        schedule: Option<Arc<Schedule>>,
-    ) -> Self {
-        if schedule.is_some() {
-            // A verified block may write directly up to the protocol limit.
-            stack.reserve_exact(1024 - stack.len());
-        }
-        Self {
+    ) -> (Self, Completion) {
+        let mut frame = Self {
             child: None,
-            ctx,
-            code,
-            input,
-            gas,
+            ctx: invocation.ctx,
+            code: invocation.code,
+            input: invocation.input,
+            gas: invocation.gas,
             stack,
             memory,
             returned: Vec::new(),
             pc: 0,
-            jumps: JumpMap::default(),
-            schedule,
+            jumps: ColdJumps::default(),
+            patience: invocation.patience,
+            source: invocation.source,
+            schedule: None,
+            items: std::ptr::null(),
+            jump_table: std::ptr::null(),
+            jump_len: 0,
+            immediates: std::ptr::null(),
+            ip: 0,
+            pending: None,
+        };
+        if let Some(schedule) = invocation.schedule {
+            frame.attach(schedule);
         }
+        (frame, invocation.completion)
+    }
+    fn attach(&mut self, schedule: Arc<Schedule>) {
+        self.items = schedule.items.as_ptr();
+        self.jump_table = schedule.jump_ip.as_ptr();
+        self.jump_len = schedule.jump_ip.len();
+        self.immediates = schedule.immediates.as_ptr();
+        self.schedule = Some(schedule);
+    }
+    /// The executing code. The buffer is immutable and outlives the frame's
+    /// execution, so the borrow is detached from `self`.
+    #[inline(always)]
+    fn code_bytes<'c>(&self) -> &'c [u8] {
+        let code: &[u8] = &self.code;
+        // SAFETY: see above. Moving the frame does not move the bytes.
+        unsafe { &*(code as *const [u8]) }
+    }
+    #[inline(always)]
+    fn input_bytes<'c>(&self) -> &'c [u8] {
+        let input: &[u8] = &self.input;
+        // SAFETY: as for `code_bytes`.
+        unsafe { &*(input as *const [u8]) }
     }
     fn charge(&mut self, gas: u64) -> EvmResult<()> {
         self.gas = self.gas.checked_sub(gas).ok_or(())?;
         Ok(())
     }
+    #[inline(always)]
     fn pop(&mut self) -> EvmResult<U256> {
-        self.stack.pop().ok_or(())
+        self.stack.pop()
     }
+    #[inline(always)]
     fn push(&mut self, v: U256) -> EvmResult<()> {
-        if self.stack.len() == 1024 {
-            return Err(());
-        }
-        self.stack.push(v);
-        Ok(())
+        self.stack.push(v)
     }
     fn region(&mut self, offset: U256, len: U256) -> EvmResult<Range<usize>> {
         memory_region(&mut self.memory, &mut self.gas, offset, len)
@@ -110,78 +146,59 @@ impl<'a> Frame<'a> {
         let len = self.pop()?;
         self.region(offset, len)
     }
-    fn jump(&mut self, target: U256) -> EvmResult<()> {
+    /// Tier 0 jump. Reports whether the frame has now jumped often enough
+    /// to be worth analyzing.
+    #[inline(always)]
+    fn jump(&mut self, target: U256) -> EvmResult<bool> {
         let pc = usize::try_from(target).map_err(|_| ())?;
-        let valid = if let Some(s) = &self.schedule {
-            s.jumps.contains(pc)
-        } else {
-            self.jumps.scan_through(&self.code, pc)
-        };
-        if !valid {
+        if !self.jumps.validate(self.code_bytes(), pc) {
             return Err(());
         }
         self.pc = pc;
-        Ok(())
+        self.patience = self.patience.wrapping_sub(1);
+        Ok(self.patience == 0)
     }
     fn write_access(&self) -> EvmResult<()> {
         if self.ctx.read_only { Err(()) } else { Ok(()) }
     }
 
-    fn hot(&mut self, s: &Schedule, b: &analysis::Block) -> EvmResult<()> {
-        // Every reachable block begins with its validated metadata word.
-        let header = unsafe { s.items[b.start as usize].header };
-        let len = self.stack.len();
-        if len < usize::from(header.need) || len + usize::from(header.growth) > 1024 {
-            return Err(());
-        }
-        self.charge(u64::from(header.gas))?;
-        self.pc = b.next;
-        let top = unsafe { self.stack.as_mut_ptr().add(len) };
-        let mut cursor = VerifiedBlock {
-            stack: &mut self.stack,
-            top,
-            pc: &mut self.pc,
-            memory: &mut self.memory,
-            gas: &mut self.gas,
-            schedule: s,
-        };
-        cursor.execute(b)
+    /// Analyze the code and continue in Tier 1 from the JUMPDEST at `pc`.
+    #[cold]
+    fn promote(&mut self, vm: &mut Vm) {
+        let schedule = vm.cache.promote(self.source, self.code_bytes(), vm.fork);
+        // A validated jump has just landed on this destination.
+        self.ip = schedule.jump_ip[self.pc];
+        assert_ne!(self.ip, u32::MAX, "promotion away from a JUMPDEST");
+        self.attach(schedule);
     }
 
     pub fn execute(&mut self, vm: &mut Vm) -> EvmResult<Exit> {
-        let schedule = self.schedule.clone();
-        #[cfg(feature = "nightly-tco")]
-        {
-            return threaded::dispatch(self, vm, schedule.as_deref());
-        }
-        #[cfg(not(feature = "nightly-tco"))]
-        {
-            if let Some(s) = schedule.as_deref() {
-                loop {
-                    if let Some(block) = s.block(self.pc) {
-                        self.hot(s, block)?;
-                    } else if let Some(outcome) = self.step(vm, false)? {
-                        return Ok(outcome);
-                    }
-                }
+        loop {
+            if self.schedule.is_some() {
+                return hot::run(self, vm);
             }
-            loop {
-                if let Some(outcome) = self.step(vm, true)? {
-                    return Ok(outcome);
-                }
+            match self.step::<true>(vm)? {
+                Some(exit) => return Ok(exit),
+                None => self.promote(vm),
             }
         }
     }
 
-    // A scheduled frame returns to its block headers after one fallback
-    // instruction. Cold bytecode stays in the dispatch loop up to a frame exit.
-    fn step(&mut self, vm: &mut Vm, run_cold: bool) -> EvmResult<Option<Exit>> {
+    #[inline(never)]
+    fn step_one(&mut self, vm: &mut Vm) -> EvmResult<Option<Exit>> {
+        self.step::<false>(vm)
+    }
+
+    // Tier 0 stays in this loop until the frame exits or earns promotion.
+    // Tier 1 runs single instructions that its schedule does not specialize.
+    #[inline(always)]
+    fn step<const COLD: bool>(&mut self, vm: &mut Vm) -> EvmResult<Option<Exit>> {
+        let code = self.code_bytes();
+        let fork = vm.fork;
         loop {
             let pc = self.pc;
-            let op = self.code.get(pc).copied().unwrap_or(0);
+            let op = code.get(pc).copied().unwrap_or(0);
             self.pc += 1;
-            let fork = vm.fork;
-            let ctx = self.ctx;
             macro_rules! push {
                 ($v:expr) => {{
                     let v = $v;
@@ -238,23 +255,23 @@ impl<'a> Frame<'a> {
                     self.charge(30 + 6 * words(r.len()))?;
                     push!(U256::from_be_slice(keccak256(&self.memory[r]).as_slice()));
                 }
-                0x30 => field!(as_word(ctx.address)),
+                0x30 => field!(as_word(self.ctx.address)),
                 0x31 => {
                     let a = addr(self.pop()?);
                     self.charge(account_cost(vm, a, 20, 400, 700))?;
                     push!(vm.balance(a));
                 }
                 0x32 => field!(as_word(vm.env.origin)),
-                0x33 => field!(as_word(ctx.caller)),
-                0x34 => field!(ctx.value),
+                0x33 => field!(as_word(self.ctx.caller)),
+                0x34 => field!(self.ctx.value),
                 0x35 => {
                     self.charge(3)?;
                     let idx = usize_sat(self.pop()?);
                     let mut bytes = [0; 32];
-                    copy_padded(&mut bytes, &self.input, idx);
+                    copy_padded(&mut bytes, self.input_bytes(), idx);
                     push!(U256::from_be_bytes(bytes));
                 }
-                0x36 => field!(U256::from(self.input.len())),
+                0x36 => field!(U256::from(self.input_bytes().len())),
                 0x37 | 0x39 | 0x3c | 0x3e => {
                     if op == 0x3e && fork < Fork::Byzantium {
                         return Err(());
@@ -280,14 +297,14 @@ impl<'a> Frame<'a> {
                     let r = self.region(dst, len)?;
                     self.charge(3 * words(r.len()))?;
                     let source = match op {
-                        0x37 => &self.input[..],
-                        0x39 => &self.code[..],
+                        0x37 => self.input_bytes(),
+                        0x39 => code,
                         0x3c => vm.code(external.unwrap()),
                         _ => &self.returned,
                     };
                     copy_padded(&mut self.memory[r], source, usize_sat(src));
                 }
-                0x38 => field!(U256::from(self.code.len())),
+                0x38 => field!(U256::from(code.len())),
                 0x3a => field!(vm.env.gas_price),
                 0x3b => {
                     let a = addr(self.pop()?);
@@ -326,7 +343,7 @@ impl<'a> Frame<'a> {
                 0x46 if fork >= Fork::Istanbul => field!(vm.env.chain_id),
                 0x47 if fork >= Fork::Istanbul => {
                     self.charge(5)?;
-                    push!(vm.balance(ctx.address));
+                    push!(vm.balance(self.ctx.address));
                 }
                 0x48 if fork >= Fork::London => field!(vm.env.base_fee),
                 0x49 if fork >= Fork::Cancun => {
@@ -364,7 +381,7 @@ impl<'a> Frame<'a> {
                 0x54 => {
                     let k = self.pop()?;
                     let cost = if fork >= Fork::Berlin {
-                        if vm.warm_slot(ctx.address, k) {
+                        if vm.warm_slot(self.ctx.address, k) {
                             2100
                         } else {
                             100
@@ -377,19 +394,21 @@ impl<'a> Frame<'a> {
                         50
                     };
                     self.charge(cost)?;
-                    push!(vm.load(ctx.address, k));
+                    push!(vm.load(self.ctx.address, k));
                 }
                 0x55 => self.sstore(vm)?,
                 0x56 => {
                     self.charge(8)?;
                     let target = self.pop()?;
-                    self.jump(target)?;
+                    if self.jump(target)? && COLD {
+                        return Ok(None);
+                    }
                 }
                 0x57 => {
                     self.charge(10)?;
                     let target = self.pop()?;
-                    if !self.pop()?.is_zero() {
-                        self.jump(target)?;
+                    if !self.pop()?.is_zero() && self.jump(target)? && COLD {
+                        return Ok(None);
                     }
                 }
                 0x58 => field!(U256::from(pc)),
@@ -404,7 +423,7 @@ impl<'a> Frame<'a> {
                     let k = self.pop()?;
                     push!(
                         vm.transient
-                            .get(&(ctx.address, k))
+                            .get(&(self.ctx.address, k))
                             .copied()
                             .unwrap_or_default()
                     );
@@ -412,7 +431,7 @@ impl<'a> Frame<'a> {
                 0x5d if fork >= Fork::Cancun => {
                     self.write_access()?;
                     self.charge(100)?;
-                    let k = (ctx.address, self.pop()?);
+                    let k = (self.ctx.address, self.pop()?);
                     let v = self.pop()?;
                     vm.undo.push(Undo::Transient(k, vm.transient.insert(k, v)));
                 }
@@ -429,27 +448,16 @@ impl<'a> Frame<'a> {
                 0x60..=0x7f => {
                     self.charge(3)?;
                     let len = push_len(op);
-                    push!(immediate(&self.code, self.pc, len));
+                    push!(immediate(code, self.pc, len));
                     self.pc += len;
                 }
                 0x80..=0x8f => {
                     self.charge(3)?;
-                    let k = self
-                        .stack
-                        .len()
-                        .checked_sub(usize::from(op - 0x7f))
-                        .ok_or(())?;
-                    push!(self.stack[k]);
+                    self.stack.dup(usize::from(op - 0x7f))?;
                 }
                 0x90..=0x9f => {
                     self.charge(3)?;
-                    let k = self
-                        .stack
-                        .len()
-                        .checked_sub(usize::from(op - 0x8e))
-                        .ok_or(())?;
-                    let top = self.stack.len() - 1;
-                    self.stack.swap(k, top);
+                    self.stack.swap(usize::from(op - 0x8f))?;
                 }
                 0xa0..=0xa4 => {
                     self.write_access()?;
@@ -460,13 +468,27 @@ impl<'a> Frame<'a> {
                     for _ in 0..n {
                         topics.push(B256::from(self.pop()?.to_be_bytes::<32>()));
                     }
-                    vm.logs.push((ctx.address, topics, self.memory[r].to_vec()));
+                    vm.logs.push((self.ctx.address, topics, self.memory[r].to_vec()));
                 }
-                0xf0 => return self.create(vm, false),
-                0xf5 if fork >= Fork::Constantinople => return self.create(vm, true),
-                0xf1 | 0xf2 => return self.call(vm, op),
-                0xf4 if fork >= Fork::Homestead => return self.call(vm, op),
-                0xfa if fork >= Fork::Byzantium => return self.call(vm, op),
+                // A call that completes without a child frame continues in
+                // line. In Tier 0, returning `None` would request promotion.
+                0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa
+                    if match op {
+                        0xf4 => fork >= Fork::Homestead,
+                        0xf5 => fork >= Fork::Constantinople,
+                        0xfa => fork >= Fork::Byzantium,
+                        _ => true,
+                    } =>
+                {
+                    let entered = match op {
+                        0xf0 => self.create(vm, false)?,
+                        0xf5 => self.create(vm, true)?,
+                        _ => self.call(vm, op)?,
+                    };
+                    if entered.is_some() {
+                        return Ok(entered);
+                    }
+                }
                 0xf3 | 0xfd if op == 0xf3 || fork >= Fork::Byzantium => {
                     let r = self.mem_args()?;
                     return Ok(Some(Exit::Halt(Outcome {
@@ -482,7 +504,7 @@ impl<'a> Frame<'a> {
                 }
                 _ => return Err(()),
             }
-            if !run_cold {
+            if !COLD {
                 return Ok(None);
             }
         }
@@ -598,11 +620,14 @@ impl<'a> Frame<'a> {
             0xfa => Some((caller, to, U256::ZERO)),
             _ => None,
         };
+        // The child reads its input from this frame's memory, which stays
+        // untouched while the frame is suspended.
+        let input = &self.memory[from];
         let start = vm.message(
             child,
             to,
             transfer,
-            Buffer::Owned(self.memory[from].to_vec()),
+            Buffer::Parent(input.as_ptr(), input.len()),
             gas,
         );
         self.suspend(start, Resume::Call(out))
@@ -657,7 +682,7 @@ impl<'a> Frame<'a> {
                 read_only: false,
                 depth: self.ctx.depth + 1,
             },
-            Buffer::Owned(init.to_vec()),
+            Buffer::Parent(init.as_ptr(), init.len()),
             gas,
         );
         self.suspend(start, Resume::Create(a))
@@ -692,7 +717,7 @@ impl<'a> Frame<'a> {
             }
         };
         // Each CALL/CREATE removed at least three arguments before suspending.
-        self.stack.push(top);
+        let _ = self.stack.push(top);
     }
     fn selfdestruct(&mut self, vm: &mut Vm) -> EvmResult<()> {
         self.write_access()?;
@@ -724,185 +749,6 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 }
-// The header proves that every intermediate stack height lies in 0..=1024.
-// While this borrow is live, only the cursor touches the stack allocation.
-// On every exit, including an exceptional halt, its Drop commits the height.
-pub(super) struct VerifiedBlock<'a> {
-    stack: &'a mut Vec<U256>,
-    top: *mut U256,
-    pc: &'a mut usize,
-    memory: &'a mut Vec<u8>,
-    gas: &'a mut u64,
-    schedule: &'a Schedule,
-}
-impl Drop for VerifiedBlock<'_> {
-    fn drop(&mut self) {
-        // SAFETY: pushes initialize before advancing, and top never moves
-        // outside this borrowed allocation or past its one-past-end pointer.
-        unsafe {
-            let len = self.top.offset_from_unsigned(self.stack.as_ptr());
-            self.stack.set_len(len);
-        }
-    }
-}
-impl VerifiedBlock<'_> {
-    #[inline(always)]
-    unsafe fn fast_pop(&mut self) -> U256 {
-        unsafe {
-            self.top = self.top.sub(1);
-            self.top.read()
-        }
-    }
-    #[inline(always)]
-    unsafe fn fast_push(&mut self, value: U256) {
-        unsafe {
-            self.top.write(value);
-            self.top = self.top.add(1);
-        }
-    }
-    #[inline]
-    fn jump(&mut self, destination: U256) -> EvmResult<()> {
-        let pc = usize::try_from(destination).map_err(|_| ())?;
-        if !self.schedule.jumps.contains(pc) {
-            return Err(());
-        }
-        *self.pc = pc;
-        Ok(())
-    }
-    #[inline(always)]
-    unsafe fn fast_op(&mut self, op: u8, v: U256) -> EvmResult<()> {
-        unsafe {
-            match op {
-                0x01..=0x07 | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
-                    let a = self.fast_pop();
-                    let b = self.fast_pop();
-                    self.fast_push(binary(op, a, b));
-                }
-                0x08 | 0x09 => {
-                    let a = self.fast_pop();
-                    let b = self.fast_pop();
-                    let m = self.fast_pop();
-                    self.fast_push(ternary(op, a, b, m));
-                }
-                0x15 | 0x19 | 0x1e => {
-                    let a = self.fast_pop();
-                    self.fast_push(unary(op, a));
-                }
-                0x50 => {
-                    self.fast_pop();
-                }
-                0x51..=0x53 => {
-                    let offset = self.fast_pop();
-                    let size = if op == 0x53 { 1 } else { 32 };
-                    let r = memory_region(self.memory, self.gas, offset, U256::from(size))?;
-                    if op == 0x51 {
-                        self.fast_push(U256::from_be_slice(&self.memory[r]));
-                    } else {
-                        let value = self.fast_pop();
-                        if op == 0x52 {
-                            self.memory[r].copy_from_slice(&value.to_be_bytes::<32>());
-                        } else {
-                            self.memory[r.start] = value.as_limbs()[0] as u8;
-                        }
-                    }
-                }
-                0x56 => {
-                    let t = self.fast_pop();
-                    self.jump(t)?;
-                }
-                0x57 => {
-                    let t = self.fast_pop();
-                    if !self.fast_pop().is_zero() {
-                        self.jump(t)?;
-                    }
-                }
-                0x58 | 0x5f..=0x7f => self.fast_push(v),
-                0x5b => {}
-                0x80..=0x8f => {
-                    let source = self.top.sub(usize::from(op - 0x7f));
-                    self.fast_push(source.read());
-                }
-                0x90..=0x9f => {
-                    let tos = self.top.sub(1);
-                    std::ptr::swap(tos, tos.sub(usize::from(op - 0x8f)));
-                }
-                _ => unreachable!(),
-            }
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    unsafe fn static_branch(&mut self, item: analysis::Operation) -> EvmResult<()> {
-        unsafe {
-            let taken = if item.pair == 0x56 {
-                true
-            } else if item.pair == 0x57 {
-                !self.fast_pop().is_zero()
-            } else if item.op == 0x15 {
-                self.fast_pop().is_zero()
-            } else {
-                let a = self.fast_pop();
-                let b = self.fast_pop();
-                !binary(item.op, a, b).is_zero()
-            };
-            if taken {
-                if item.arg == u32::MAX {
-                    return Err(());
-                }
-                *self.pc = item.arg as usize;
-            }
-        }
-        Ok(())
-    }
-    #[cfg(feature = "nightly-tco")]
-    fn execute(&mut self, b: &analysis::Block) -> EvmResult<()> {
-        let words = &self.schedule.items[b.start as usize + 1..b.end as usize];
-        threaded::hot_block(self, words)
-    }
-    #[cfg(not(feature = "nightly-tco"))]
-    fn execute(&mut self, b: &analysis::Block) -> EvmResult<()> {
-        let schedule = self.schedule;
-        for word in &schedule.items[b.start as usize + 1..b.end as usize] {
-            // SAFETY: analyzer includes each source instruction, including the
-            // intermediate height of fused instructions. Stack capacity is 1024.
-            unsafe {
-                let item = word.operation;
-                let op = item.op;
-                if op == 0x50 {
-                    self.top = self.top.sub(usize::from(item.count));
-                    continue;
-                }
-                if matches!(item.pair, 0x56 | 0x57) || item.tail == 0x57 {
-                    self.static_branch(item)?;
-                    continue;
-                }
-                if item.tail == 0x16 {
-                    let [a, b, c, _] = *self.fast_pop().as_limbs();
-                    self.fast_push(U256::from_limbs([a, b, c & u32::MAX as u64, 0]));
-                    continue;
-                }
-                let value = if item.count == 0 {
-                    schedule.immediates[item.arg as usize]
-                } else {
-                    U256::from(item.arg)
-                };
-                if (0x5f..=0x7f).contains(&op) && item.pair != 0 {
-                    let rhs = self.fast_pop();
-                    self.fast_push(binary(item.pair, value, rhs));
-                } else {
-                    self.fast_op(op, value)?;
-                    if item.pair != 0 {
-                        self.fast_op(item.pair, value)?;
-                    }
-                    if item.tail != 0 {
-                        self.fast_op(item.tail, U256::ZERO)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
 fn account_cost(
     vm: &mut Vm,
     address: Address,
@@ -927,36 +773,80 @@ fn copy_padded(dst: &mut [u8], src: &[u8], offset: usize) {
     dst[n..].fill(0);
 }
 
-#[cfg(feature = "nightly-tco")]
-#[path = "threaded.rs"]
-pub(super) mod threaded;
+#[path = "hot.rs"]
+pub(super) mod hot;
 
 #[cfg(test)]
-mod cursor_tests {
+mod tier_tests {
     use super::*;
 
-    #[test]
-    fn exceptional_exit_commits_cursor_before_frame_recycling() {
-        // PUSH 7; PUSH 255; MLOAD. The block pays its fixed gas but
-        // cannot afford expansion. MLOAD consumes the offset before failing.
-        let code = [0x60, 7, 0x60, 255, 0x51];
-        let schedule = Schedule::new(&code, Fork::Osaka);
-        let mut frame = Frame::new(
-            Context {
-                address: Address::ZERO,
-                caller: Address::ZERO,
-                value: U256::ZERO,
-                read_only: false,
-                depth: 0,
+    fn frame<'a>(code: &'a [u8], gas: u64, schedule: Option<Arc<Schedule>>) -> Frame<'a> {
+        Frame::new(
+            Invocation {
+                ctx: Context {
+                    address: Address::ZERO,
+                    caller: Address::ZERO,
+                    value: U256::ZERO,
+                    read_only: false,
+                    depth: 0,
+                },
+                code: Buffer::Borrowed(code),
+                input: Buffer::Borrowed(&[]),
+                gas,
+                schedule,
+                patience: 1,
+                source: None,
+                completion: Completion {
+                    checkpoint: Checkpoint {
+                        undo: 0,
+                        logs: 0,
+                        refund: 0,
+                    },
+                    deploy: None,
+                    nested: false,
+                },
             },
-            Buffer::Borrowed(&code),
-            Buffer::Borrowed(&[]),
-            9,
-            Vec::with_capacity(1024),
+            Stack::default(),
             Vec::new(),
-            None,
-        );
-        assert!(frame.hot(&schedule, schedule.block(0).unwrap()).is_err());
-        assert_eq!(frame.stack, [U256::from(7)]);
+        )
+        .0
+    }
+
+    #[test]
+    fn block_fails_before_running_when_gas_is_short() {
+        // PUSH 7; PUSH 255; MLOAD needs 9 static gas plus memory expansion.
+        let code = [0x60, 7, 0x60, 255, 0x51];
+        let schedule = Arc::new(Schedule::new(&code, Fork::Osaka));
+        let mut world = World::default();
+        let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+        assert!(frame(&code, 8, Some(schedule.clone())).execute(&mut vm).is_err());
+        assert!(frame(&code, 9, Some(schedule)).execute(&mut vm).is_err());
+        assert!(frame(&code, 8, None).execute(&mut vm).is_err());
+    }
+
+    #[test]
+    fn frame_switches_tiers_at_its_first_taken_jump() {
+        // Count down from 5 in a loop, then return the counter slot.
+        // PUSH1 5; JUMPDEST; PUSH1 1; SWAP1; SUB; DUP1; PUSH1 2; JUMPI;
+        // PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
+        let code = [
+            0x60, 5, 0x5b, 0x60, 1, 0x90, 0x03, 0x80, 0x60, 2, 0x57, 0x5f, 0x52, 0x60, 32, 0x5f,
+            0xf3,
+        ];
+        let mut world = World::default();
+        let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+        let mut switching = frame(&code, 1000, None);
+        let Ok(Exit::Halt(switched)) = switching.execute(&mut vm) else {
+            panic!("frame did not halt");
+        };
+        assert!(switching.schedule.is_some());
+        let mut cold = frame(&code, 1000, None);
+        cold.patience = u32::MAX;
+        let Ok(Exit::Halt(reference)) = cold.execute(&mut vm) else {
+            panic!("frame did not halt");
+        };
+        assert!(cold.schedule.is_none());
+        assert_eq!(switched, reference);
+        assert_eq!(reference.output, [0; 32]);
     }
 }

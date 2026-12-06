@@ -1,15 +1,17 @@
 //! Frontier through Osaka execution state and EVM message frames.
 use crate::Fork;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use std::collections::{HashMap, HashSet};
+use alloy_primitives::map::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod access;
 mod analysis;
 mod frame;
+mod stack;
 
-pub use analysis::CodeCache;
-pub type SlotStore = alloy_primitives::map::HashMap<U256, U256>;
+pub use analysis::{CodeCache, Tiering};
+pub type SlotStore = HashMap<U256, U256>;
+/// Accounts by address. Build one with `World::default()` or `collect()`.
 pub type World = HashMap<Address, Account>;
 pub type Event = (Address, Vec<B256>, Vec<u8>);
 
@@ -41,7 +43,7 @@ pub struct Env {
     pub timestamp: u64,
     pub gas_limit: u64,
     pub blob_hashes: Vec<B256>,
-    pub block_hashes: HashMap<u64, B256>,
+    pub block_hashes: std::collections::HashMap<u64, B256>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,16 +104,19 @@ struct Context {
 
 enum Buffer<'b> {
     Borrowed(&'b [u8]),
-    Owned(Vec<u8>),
     Shared(Bytes),
+    /// Bytes inside the memory of the suspended calling frame.
+    Parent(*const u8, usize),
 }
 impl std::ops::Deref for Buffer<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
             Self::Borrowed(b) => b,
-            Self::Owned(b) => b,
             Self::Shared(b) => b,
+            // SAFETY: the caller's memory is neither resized nor written
+            // until this frame has completed.
+            Self::Parent(start, len) => unsafe { std::slice::from_raw_parts(*start, *len) },
         }
     }
 }
@@ -128,6 +133,8 @@ struct Invocation<'b> {
     input: Buffer<'b>,
     gas: u64,
     schedule: Option<Arc<analysis::Schedule>>,
+    patience: u32,
+    source: Option<Address>,
     completion: Completion,
 }
 
@@ -155,8 +162,8 @@ pub struct Vm<'a> {
     undo: Vec<Undo>,
     warm_accounts: access::AccessSet<Address, 8>,
     warm_slots: access::AccessSet<(Address, U256), 8>,
-    originals: alloy_primitives::map::HashMap<(Address, U256), U256>,
-    transient: alloy_primitives::map::HashMap<(Address, U256), U256>,
+    originals: HashMap<(Address, U256), U256>,
+    transient: HashMap<(Address, U256), U256>,
     touched: HashSet<Address>,
     created: HashSet<Address>,
     destruct: HashSet<Address>,
@@ -186,9 +193,9 @@ impl<'a> Vm<'a> {
             warm_slots: Default::default(),
             originals: Default::default(),
             transient: Default::default(),
-            touched: HashSet::new(),
-            created: HashSet::new(),
-            destruct: HashSet::new(),
+            touched: HashSet::default(),
+            created: HashSet::default(),
+            destruct: HashSet::default(),
         }
     }
 
@@ -413,6 +420,7 @@ impl<'a> Vm<'a> {
             if raw.is_empty() {
                 Outcome::ok(gas, Vec::new())
             } else {
+                let patience = self.cache.tiering.jumps(raw.len());
                 let (code, schedule) = self.cache.enter(src, raw, self.fork);
                 return Start::Execute(Invocation {
                     ctx,
@@ -420,6 +428,8 @@ impl<'a> Vm<'a> {
                     input,
                     gas,
                     schedule,
+                    patience,
+                    source: Some(src),
                     completion: Completion {
                         checkpoint: cp,
                         deploy: None,
@@ -464,6 +474,8 @@ impl<'a> Vm<'a> {
         self.transfer(ctx.caller, a, ctx.value);
         Start::Execute(Invocation {
             ctx,
+            patience: self.cache.tiering.jumps(init.len()),
+            source: None,
             code: init,
             schedule: None,
             input: Buffer::Borrowed(&[]),
@@ -499,18 +511,7 @@ impl<'a> Vm<'a> {
     }
     fn enter<'b>(&mut self, invocation: Invocation<'b>) -> (frame::Frame<'b>, Completion) {
         let (stack, memory) = self.cache.frames.pop().unwrap_or_default();
-        (
-            frame::Frame::new(
-                invocation.ctx,
-                invocation.code,
-                invocation.input,
-                invocation.gas,
-                stack,
-                memory,
-                invocation.schedule,
-            ),
-            invocation.completion,
-        )
+        frame::Frame::new(invocation, stack, memory)
     }
 
     fn drive(&mut self, start: Start<'_>) -> Outcome {
@@ -548,8 +549,8 @@ impl<'a> Vm<'a> {
         }
     }
 }
-fn restore<K: std::hash::Hash + Eq, V, S: std::hash::BuildHasher>(
-    m: &mut HashMap<K, V, S>,
+fn restore<K: std::hash::Hash + Eq, V>(
+    m: &mut HashMap<K, V>,
     k: K,
     v: Option<V>,
 ) {

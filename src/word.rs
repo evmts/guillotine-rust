@@ -52,17 +52,87 @@ fn divrem<const REM: bool>(a: U256, b: U256) -> U256 {
     if REM { r } else { q }
 }
 
-#[inline]
+/// Unsigned comparison as the borrow out of a four-limb subtraction.
+#[inline(always)]
+pub fn lt(a: U256, b: U256) -> bool {
+    let (a, b) = (a.as_limbs(), b.as_limbs());
+    let (_, mut borrow) = a[0].overflowing_sub(b[0]);
+    let mut i = 1;
+    while i < 4 {
+        let (d, b1) = a[i].overflowing_sub(b[i]);
+        let (_, b2) = d.overflowing_sub(borrow as u64);
+        borrow = b1 | b2;
+        i += 1;
+    }
+    borrow
+}
+
+#[inline(always)]
+pub fn is_zero(a: U256) -> bool {
+    let [a, b, c, d] = *a.as_limbs();
+    a | b | c | d == 0
+}
+
+#[inline(always)]
+pub fn eq(a: U256, b: U256) -> bool {
+    let (a, b) = (a.as_limbs(), b.as_limbs());
+    (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) == 0
+}
+
+/// Shift amounts of 256 or more clear the word.
+#[inline(always)]
+fn shift_amount(by: U256) -> Option<(usize, u32)> {
+    let [s, b, c, d] = *by.as_limbs();
+    (b | c | d == 0 && s < 256).then_some(((s / 64) as usize, (s % 64) as u32))
+}
+
+#[inline(always)]
+pub fn shl(value: U256, by: U256) -> U256 {
+    let Some((limbs, bits)) = shift_amount(by) else {
+        return U256::ZERO;
+    };
+    let v = value.as_limbs();
+    let mut out = [0u64; 4];
+    let mut i = limbs;
+    while i < 4 {
+        out[i] = v[i - limbs] << bits;
+        if bits != 0 && i > limbs {
+            out[i] |= v[i - limbs - 1] >> (64 - bits);
+        }
+        i += 1;
+    }
+    U256::from_limbs(out)
+}
+
+#[inline(always)]
+pub fn shr(value: U256, by: U256) -> U256 {
+    let Some((limbs, bits)) = shift_amount(by) else {
+        return U256::ZERO;
+    };
+    let v = value.as_limbs();
+    let mut out = [0u64; 4];
+    let mut i = 0;
+    while i + limbs < 4 {
+        out[i] = v[i + limbs] >> bits;
+        if bits != 0 && i + limbs + 1 < 4 {
+            out[i] |= v[i + limbs + 1] << (64 - bits);
+        }
+        i += 1;
+    }
+    U256::from_limbs(out)
+}
+
+#[inline(always)]
 pub fn unary(op: u8, a: U256) -> U256 {
     match op {
-        0x15 => U256::from(a == U256::ZERO),
+        0x15 => U256::from(is_zero(a)),
         0x19 => !a,
         0x1e => U256::from(a.leading_zeros()),
         _ => unreachable!("not a unary opcode"),
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn binary(op: u8, a: U256, b: U256) -> U256 {
     match op {
         0x01 => a.wrapping_add(b),
@@ -89,14 +159,14 @@ pub fn binary(op: u8, a: U256, b: U256) -> U256 {
             let sign = U256::ONE << bit;
             ((b & (sign | (sign - U256::ONE))) ^ sign).wrapping_sub(sign)
         }
-        0x10 => U256::from(a < b),
-        0x11 => U256::from(a > b),
+        0x10 => U256::from(lt(a, b)),
+        0x11 => U256::from(lt(b, a)),
         0x12 | 0x13 => {
             let msb = U256::from_limbs([0, 0, 0, 1 << 63]);
             let (x, y) = (a ^ msb, b ^ msb);
-            U256::from(if op == 0x12 { x < y } else { x > y })
+            U256::from(if op == 0x12 { lt(x, y) } else { lt(y, x) })
         }
-        0x14 => U256::from(a == b),
+        0x14 => U256::from(eq(a, b)),
         0x16 => a & b,
         0x17 => a | b,
         0x18 => a ^ b,
@@ -108,17 +178,17 @@ pub fn binary(op: u8, a: U256, b: U256) -> U256 {
                 U256::from(b.byte(31 - index))
             }
         }
-        0x1b => b << a.saturating_to::<usize>().min(256),
-        0x1c => b >> a.saturating_to::<usize>().min(256),
+        0x1b => shl(b, a),
+        0x1c => shr(b, a),
         0x1d => {
             let sign = sign_mask(b);
-            ((b ^ sign) >> a.saturating_to::<usize>().min(256)) ^ sign
+            shr(b ^ sign, a) ^ sign
         }
         _ => unreachable!("not a binary opcode"),
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn ternary(op: u8, a: U256, b: U256, modulus: U256) -> U256 {
     if modulus == U256::ZERO {
         return U256::ZERO;
@@ -153,6 +223,39 @@ mod tests {
             U256::MAX - U256::from(127)
         );
         assert_eq!(unary(0x1e, U256::ZERO), U256::from(256));
+    }
+
+    #[test]
+    fn comparisons_and_shifts_against_ruint() {
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 11
+        };
+        for round in 0..4096 {
+            // Clear high limbs on some rounds to exercise equal prefixes.
+            let mut word = || {
+                let keep = next() | 1;
+                U256::from_limbs(std::array::from_fn(|i| {
+                    if (keep >> i) & 1 == 1 { next() << 11 | next() } else { 0 }
+                }))
+            };
+            let (a, b) = (word(), word());
+            let b = if round % 5 == 0 { a } else { b };
+            assert_eq!(lt(a, b), a < b);
+            assert_eq!(eq(a, b), a == b);
+            assert_eq!(binary(0x12, a, b) == U256::ONE, a.bit(255) & !b.bit(255) || (a.bit(255) == b.bit(255) && a < b));
+            let random = (next() % 256) as usize;
+            for by in [0, 1, 63, 64, 65, 127, 128, 191, 192, 255, 256, 300, random] {
+                let amount = U256::from(by);
+                assert_eq!(shl(a, amount), a << by.min(256));
+                assert_eq!(shr(a, amount), a >> by.min(256));
+                let sign = if a.bit(255) { U256::MAX } else { U256::ZERO };
+                assert_eq!(binary(0x1d, amount, a), ((a ^ sign) >> by.min(256)) ^ sign);
+            }
+            assert_eq!(shl(a, U256::from_limbs([1, 1, 0, 0])), U256::ZERO);
+            assert_eq!(shr(a, U256::MAX), U256::ZERO);
+        }
     }
 
     #[test]
