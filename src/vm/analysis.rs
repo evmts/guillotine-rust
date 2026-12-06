@@ -251,6 +251,7 @@ pub(super) enum K {
     PushLt, PushGt, PushEq, Mask160,
     Mload, Mstore, Mstore8, PushMload, PushMstore,
     CallDataLoad, CallDataSize, CallValue, Caller, Address,
+    Sload, Sstore, Tload, Tstore,
 }
 
 impl K {
@@ -291,13 +292,12 @@ impl K {
     }
 }
 
-/// The stable interpreter reads the operation from the low byte of each word.
-/// The tail-call interpreter stores a handler word, then the operand if any.
+/// One stream word: the handler of an operation, or the operand after it.
+/// Only the analyzer writes words, so a handler word always holds a handler.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) union Word {
     pub raw: u64,
-    #[cfg(feature = "nightly-tco")]
     pub handler: super::frame::hot::Handler,
 }
 const _: () = assert!(std::mem::size_of::<Word>() == 8);
@@ -324,6 +324,10 @@ fn basic(op: u8, f: Fork) -> Option<(i32, i32, u64)> {
         0x50 => (1, 0, 2),
         0x51 => (1, 1, 3),
         0x52 | 0x53 => (2, 0, 3),
+        // SLOAD charges its whole fork-dependent cost when it runs.
+        0x54 => (1, 1, 0),
+        0x5c if f >= Fork::Cancun => (1, 1, 100),
+        0x5d if f >= Fork::Cancun => (2, 0, 100),
         0x56 => (1, 0, 8),
         0x57 => (2, 0, 10),
         0x58 => (0, 1, 2),
@@ -349,7 +353,7 @@ fn basic(op: u8, f: Fork) -> Option<(i32, i32, u64)> {
 fn general(op: u8, f: Fork) -> Option<(i32, i32)> {
     Some(match op {
         0x0a | 0x20 => (2, 1),
-        0x31 | 0x3b | 0x40 | 0x54 => (1, 1),
+        0x31 | 0x3b | 0x40 => (1, 1),
         0x32 | 0x38 | 0x3a | 0x41..=0x45 | 0x59 => (0, 1),
         0x37 | 0x39 => (3, 0),
         0x3c => (4, 0),
@@ -358,9 +362,8 @@ fn general(op: u8, f: Fork) -> Option<(i32, i32)> {
         0x3f if f >= Fork::Constantinople => (1, 1),
         0x46 | 0x47 if f >= Fork::Istanbul => (0, 1),
         0x48 if f >= Fork::London => (0, 1),
-        0x49 | 0x5c if f >= Fork::Cancun => (1, 1),
+        0x49 if f >= Fork::Cancun => (1, 1),
         0x4a if f >= Fork::Cancun => (0, 1),
-        0x5d if f >= Fork::Cancun => (2, 0),
         0x5e if f >= Fork::Cancun => (3, 0),
         0xa0..=0xa4 => (2 + i32::from(op - 0xa0), 0),
         _ => return None,
@@ -415,6 +418,9 @@ fn plain(op: u8) -> K {
         0x51 => K::Mload,
         0x52 => K::Mstore,
         0x53 => K::Mstore8,
+        0x54 => K::Sload,
+        0x5c => K::Tload,
+        0x5d => K::Tstore,
         0x80..=0x8f => K::Dup1.offset(op - 0x80),
         0x90..=0x9f => K::Swap1.offset(op - 0x90),
         _ => unreachable!("not a plain scheduled opcode"),
@@ -453,29 +459,32 @@ struct Builder {
     delta: i32,
     low: i32,
     high: i32,
+    /// Source instructions in the open block.
+    length: u32,
 }
+
+/// Longest block in source instructions. A header is the only point where
+/// the stable dispatcher can unwind its native stack, so the distance
+/// between headers bounds how deep a build without tail calls can nest.
+const BLOCK_LIMIT: u32 = 128;
 
 impl Builder {
     fn emit(&mut self, kind: K, arg: u32) -> (usize, usize) {
         let first = self.items.len();
-        let raw = u64::from(arg) << 32 | kind as u64;
-        #[cfg(feature = "nightly-tco")]
-        {
+        self.items.push(Word {
+            handler: super::frame::hot::handler(kind),
+        });
+        if kind.has_operand() {
             self.items.push(Word {
-                handler: super::frame::hot::handler(kind),
+                raw: u64::from(arg) << 32,
             });
-            if kind.has_operand() {
-                self.items.push(Word { raw });
-            }
         }
-        #[cfg(not(feature = "nightly-tco"))]
-        self.items.push(Word { raw });
         (first, self.items.len() - 1)
     }
     fn open(&mut self) {
         if self.header.is_none() {
             self.header = Some(self.emit(K::Hdr, 0).1);
-            (self.gas, self.delta, self.low, self.high) = (0, 0, 0, 0);
+            (self.gas, self.delta, self.low, self.high, self.length) = (0, 0, 0, 0, 0);
         }
     }
     fn close(&mut self) {
@@ -484,7 +493,7 @@ impl Builder {
             let growth = self.high.min(1025) as u64;
             let gas = self.gas.min(u64::from(u32::MAX));
             self.items[at] = Word {
-                raw: gas << 32 | growth << 20 | need << 8 | K::Hdr as u64,
+                raw: gas << 32 | growth << 20 | need << 8,
             };
         }
     }
@@ -493,6 +502,7 @@ impl Builder {
         self.delta += give - take;
         self.high = self.high.max(self.delta);
         self.gas += gas;
+        self.length += 1;
     }
     fn account_op(&mut self, op: u8, fork: Fork) {
         let (take, give, gas) = basic(op, fork).expect("scheduled opcode");
@@ -516,6 +526,7 @@ impl Schedule {
             delta: 0,
             low: 0,
             high: 0,
+            length: 0,
         };
         let mut jump_ip = vec![u32::MAX; code.len()];
         let at = |pc: usize| code.get(pc).copied();
@@ -539,6 +550,9 @@ impl Schedule {
                 pc += 1 + n;
                 continue;
             }
+            if b.length >= BLOCK_LIMIT {
+                b.close();
+            }
             if basic(op, fork).is_none() {
                 if let Some((take, give)) = general(op, fork) {
                     b.open();
@@ -546,7 +560,11 @@ impl Schedule {
                     b.emit(K::Step, pc as u32);
                 } else {
                     b.close();
-                    b.emit(K::Step, pc as u32);
+                    if op == 0x55 {
+                        b.emit(K::Sstore, 0);
+                    } else {
+                        b.emit(K::Step, pc as u32);
+                    }
                     dead = !resumes(op, fork);
                 }
                 pc += 1;

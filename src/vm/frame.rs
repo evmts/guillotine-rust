@@ -10,7 +10,6 @@ pub(super) struct Frame<'a> {
     ctx: Context,
     code: Buffer<'a>,
     input: Buffer<'a>,
-    pub(super) child: Option<(Invocation<'static>, Resume)>,
     pub stack: Stack,
     pub memory: Vec<u8>,
     returned: Vec<u8>,
@@ -30,6 +29,9 @@ pub(super) struct Frame<'a> {
     /// Tier 1 cursor: the stream index at which to resume.
     ip: u32,
     pending: Option<Exit>,
+    /// Native stack address below which the stable dispatcher unwinds.
+    #[cfg_attr(feature = "nightly-tco", allow(dead_code))]
+    native_floor: usize,
 }
 fn addr(x: U256) -> Address {
     Address::from_slice(&x.to_be_bytes::<32>()[12..])
@@ -80,7 +82,6 @@ impl<'a> Frame<'a> {
         memory: Vec<u8>,
     ) -> (Self, Completion) {
         let mut frame = Self {
-            child: None,
             ctx: invocation.ctx,
             code: invocation.code,
             input: invocation.input,
@@ -99,6 +100,7 @@ impl<'a> Frame<'a> {
             immediates: std::ptr::null(),
             ip: 0,
             pending: None,
+            native_floor: 0,
         };
         if let Some(schedule) = invocation.schedule {
             frame.attach(schedule);
@@ -380,8 +382,9 @@ impl<'a> Frame<'a> {
                 }
                 0x54 => {
                     let k = self.pop()?;
+                    let at = vm.storage_slot(self.ctx.address, k);
                     let cost = if fork >= Fork::Berlin {
-                        if vm.warm_slot(self.ctx.address, k) {
+                        if vm.warm_slot_at(at) {
                             2100
                         } else {
                             100
@@ -394,7 +397,7 @@ impl<'a> Frame<'a> {
                         50
                     };
                     self.charge(cost)?;
-                    push!(vm.load(self.ctx.address, k));
+                    push!(vm.slots.slots[at].value);
                 }
                 0x55 => self.sstore(vm)?,
                 0x56 => {
@@ -421,19 +424,14 @@ impl<'a> Frame<'a> {
                 0x5c if fork >= Fork::Cancun => {
                     self.charge(100)?;
                     let k = self.pop()?;
-                    push!(
-                        vm.transient
-                            .get(&(self.ctx.address, k))
-                            .copied()
-                            .unwrap_or_default()
-                    );
+                    push!(vm.transient(self.ctx.address, k));
                 }
                 0x5d if fork >= Fork::Cancun => {
                     self.write_access()?;
                     self.charge(100)?;
-                    let k = (self.ctx.address, self.pop()?);
+                    let k = self.pop()?;
                     let v = self.pop()?;
-                    vm.undo.push(Undo::Transient(k, vm.transient.insert(k, v)));
+                    vm.set_transient(self.ctx.address, k, v);
                 }
                 0x5e if fork >= Fork::Cancun => {
                     let dst = self.pop()?;
@@ -510,69 +508,9 @@ impl<'a> Frame<'a> {
         }
     }
     fn sstore(&mut self, vm: &mut Vm) -> EvmResult<()> {
-        self.write_access()?;
-        if vm.fork >= Fork::Istanbul && self.gas <= 2300 {
-            return Err(());
-        }
-        let a = self.ctx.address;
         let k = self.pop()?;
         let new = self.pop()?;
-        let old = vm.load(a, k);
-        if vm.fork >= Fork::Berlin && vm.warm_slot(a, k) {
-            self.charge(2100)?;
-        }
-        let clear = if vm.fork >= Fork::London { 4800 } else { 15000 };
-        let cost = if vm.fork == Fork::Constantinople || vm.fork >= Fork::Istanbul {
-            let read = if vm.fork >= Fork::Berlin {
-                100
-            } else if vm.fork >= Fork::Istanbul {
-                800
-            } else {
-                200
-            };
-            let reset = if vm.fork >= Fork::Berlin { 2900 } else { 5000 };
-            let original = *vm.originals.entry((a, k)).or_insert(old);
-            if old == new {
-                read
-            } else if original == old {
-                if original.is_zero() {
-                    20000
-                } else {
-                    if new.is_zero() {
-                        vm.refund += clear;
-                    }
-                    reset
-                }
-            } else {
-                if !original.is_zero() {
-                    if old.is_zero() {
-                        vm.refund -= clear;
-                    }
-                    if new.is_zero() {
-                        vm.refund += clear;
-                    }
-                }
-                if original == new {
-                    vm.refund += if original.is_zero() {
-                        20000 - read
-                    } else {
-                        reset - read
-                    };
-                }
-                read
-            }
-        } else if old.is_zero() && !new.is_zero() {
-            20000
-        } else {
-            if !old.is_zero() && new.is_zero() {
-                vm.refund += 15000;
-            }
-            5000
-        };
-        self.charge(cost as u64)?;
-        if old != new {
-            vm.store(a, k, new);
-        }
+        self.gas = sstore(vm, &self.ctx, k, new, self.gas)?;
         Ok(())
     }
     fn call(&mut self, vm: &mut Vm, op: u8) -> EvmResult<Option<Exit>> {
@@ -586,13 +524,14 @@ impl<'a> Frame<'a> {
         let from = self.mem_args()?;
         let out = self.mem_args()?;
         let mut base = account_cost(vm, to, 40, 700, 700);
-        if let Some(delegate) = vm.delegate(to) {
+        let (delegate, dead) = vm.probe(to);
+        if let Some(delegate) = delegate {
             base += if vm.warm_address(delegate) { 2600 } else { 100 };
         }
         if !amount.is_zero() {
             base += 9000;
         }
-        if op == 0xf1 && vm.dead(to) && (vm.fork < Fork::Spurious || !amount.is_zero()) {
+        if op == 0xf1 && dead && (vm.fork < Fork::Spurious || !amount.is_zero()) {
             base += 25000;
         }
         self.charge(base)?;
@@ -630,7 +569,7 @@ impl<'a> Frame<'a> {
             Buffer::Parent(input.as_ptr(), input.len()),
             gas,
         );
-        self.suspend(start, Resume::Call(out))
+        self.suspend(vm, start, Resume::Call(out))
     }
     fn create(&mut self, vm: &mut Vm, salted: bool) -> EvmResult<Option<Exit>> {
         self.write_access()?;
@@ -685,17 +624,22 @@ impl<'a> Frame<'a> {
             Buffer::Parent(init.as_ptr(), init.len()),
             gas,
         );
-        self.suspend(start, Resume::Create(a))
+        self.suspend(vm, start, Resume::Create(a))
     }
 
-    fn suspend(&mut self, start: Start<'static>, resume: Resume) -> EvmResult<Option<Exit>> {
+    fn suspend(
+        &mut self,
+        vm: &mut Vm,
+        start: Start<'static>,
+        resume: Resume,
+    ) -> EvmResult<Option<Exit>> {
         match start {
             Start::Complete(result) => {
                 self.resume(resume, result);
                 Ok(None)
             }
             Start::Execute(child) => {
-                self.child = Some((child, resume));
+                vm.child = Some((child, resume));
                 Ok(Some(Exit::Enter))
             }
         }
@@ -748,6 +692,76 @@ impl<'a> Frame<'a> {
         }
         Ok(())
     }
+}
+/// SSTORE under every fork's metering. Returns the gas left after the write.
+fn sstore(vm: &mut Vm, ctx: &Context, k: U256, new: U256, gas: u64) -> EvmResult<u64> {
+    if ctx.read_only || (vm.fork >= Fork::Istanbul && gas <= 2300) {
+        return Err(());
+    }
+    let mut gas = gas;
+    let mut charge = |amount: u64| -> EvmResult<()> {
+        gas = gas.checked_sub(amount).ok_or(())?;
+        Ok(())
+    };
+    let a = ctx.address;
+    let at = vm.storage_slot(a, k);
+    let old = vm.slots.slots[at].value;
+    if vm.fork >= Fork::Berlin && vm.warm_slot_at(at) {
+        charge(2100)?;
+    }
+    let clear = if vm.fork >= Fork::London { 4800 } else { 15000 };
+    let cost = if vm.fork == Fork::Constantinople || vm.fork >= Fork::Istanbul {
+        let read = if vm.fork >= Fork::Berlin {
+            100
+        } else if vm.fork >= Fork::Istanbul {
+            800
+        } else {
+            200
+        };
+        let reset = if vm.fork >= Fork::Berlin { 2900 } else { 5000 };
+        let original = vm.slots.slots[at].original;
+        if old == new {
+            read
+        } else if original == old {
+            if original.is_zero() {
+                20000
+            } else {
+                if new.is_zero() {
+                    vm.refund += clear;
+                }
+                reset
+            }
+        } else {
+            if !original.is_zero() {
+                if old.is_zero() {
+                    vm.refund -= clear;
+                }
+                if new.is_zero() {
+                    vm.refund += clear;
+                }
+            }
+            if original == new {
+                vm.refund += if original.is_zero() {
+                    20000 - read
+                } else {
+                    reset - read
+                };
+            }
+            read
+        }
+    } else if old.is_zero() && !new.is_zero() {
+        20000
+    } else {
+        if !old.is_zero() && new.is_zero() {
+            vm.refund += 15000;
+        }
+        5000
+    };
+    charge(cost as u64)?;
+    if old != new {
+        vm.set_storage(at, new);
+    }
+    Ok(gas)
 }
 fn account_cost(
     vm: &mut Vm,

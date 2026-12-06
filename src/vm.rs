@@ -7,6 +7,7 @@ use std::sync::Arc;
 mod access;
 mod analysis;
 mod frame;
+mod slots;
 mod stack;
 
 pub use analysis::{CodeCache, Tiering};
@@ -77,10 +78,11 @@ enum Undo {
     Account(Address, Option<Box<Account>>),
     Nonce(Address, u64),
     Balance(Address, U256),
-    Slot(Address, U256, Option<U256>),
-    Transient((Address, U256), Option<U256>),
+    /// Slot table index and the value to restore.
+    Slot(u32, U256),
+    Transient(u32, U256),
     WarmAddress(Address),
-    WarmSlot((Address, U256)),
+    WarmSlot(u32),
     Touched(Address),
     Created(Address),
     Destruct(Address),
@@ -161,9 +163,9 @@ pub struct Vm<'a> {
     pub cache: CodeCache,
     undo: Vec<Undo>,
     warm_accounts: access::AccessSet<Address, 8>,
-    warm_slots: access::AccessSet<(Address, U256), 8>,
-    originals: HashMap<(Address, U256), U256>,
-    transient: HashMap<(Address, U256), U256>,
+    slots: slots::SlotTable,
+    /// The call a frame has just requested, with how to resume its caller.
+    child: Option<(Invocation<'static>, Resume)>,
     touched: HashSet<Address>,
     created: HashSet<Address>,
     destruct: HashSet<Address>,
@@ -190,9 +192,8 @@ impl<'a> Vm<'a> {
             cache: CodeCache::default(),
             undo: Vec::new(),
             warm_accounts: Default::default(),
-            warm_slots: Default::default(),
-            originals: Default::default(),
-            transient: Default::default(),
+            slots: Default::default(),
+            child: None,
             touched: HashSet::default(),
             created: HashSet::default(),
             destruct: HashSet::default(),
@@ -214,11 +215,53 @@ impl<'a> Vm<'a> {
         cold
     }
     pub fn warm_slot(&mut self, address: Address, key: U256) -> bool {
-        let cold = self.warm_slots.insert((address, key));
+        let at = self.slots.find(address, key);
+        self.warm_slot_at(at)
+    }
+    /// Mark a slot warm and report whether it was cold.
+    #[inline]
+    fn warm_slot_at(&mut self, at: usize) -> bool {
+        let slot = &mut self.slots.slots[at];
+        let cold = !slot.warm;
         if cold {
-            self.undo.push(Undo::WarmSlot((address, key)));
+            slot.warm = true;
+            self.undo.push(Undo::WarmSlot(at as u32));
         }
         cold
+    }
+    /// Slot table index with the persistent value read from the world state.
+    #[inline]
+    fn storage_slot(&mut self, address: Address, key: U256) -> usize {
+        let at = self.slots.find(address, key);
+        let slot = &mut self.slots.slots[at];
+        if !slot.loaded {
+            let value = self
+                .state
+                .get(&address)
+                .and_then(|x| x.storage.get(&key))
+                .copied()
+                .unwrap_or_default();
+            (slot.value, slot.original, slot.loaded) = (value, value, true);
+        }
+        at
+    }
+    #[inline]
+    fn set_storage(&mut self, at: usize, value: U256) {
+        let slot = &mut self.slots.slots[at];
+        self.undo.push(Undo::Slot(at as u32, slot.value));
+        slot.value = value;
+    }
+    #[inline]
+    fn transient(&mut self, address: Address, key: U256) -> U256 {
+        let at = self.slots.find(address, key);
+        self.slots.slots[at].transient
+    }
+    #[inline]
+    fn set_transient(&mut self, address: Address, key: U256, value: U256) {
+        let at = self.slots.find(address, key);
+        let slot = &mut self.slots.slots[at];
+        self.undo.push(Undo::Transient(at as u32, slot.transient));
+        slot.transient = value;
     }
     pub fn touch(&mut self, address: Address) {
         if self.touched.insert(address) {
@@ -226,7 +269,23 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Apply the transaction's storage writes and account deletions to the
+    /// world state. Storage written through `call` or `create` is visible in
+    /// `state` only after this.
     pub fn finish(&mut self) {
+        for slot in std::mem::take(&mut self.slots).slots {
+            if slot.value == slot.original {
+                continue;
+            }
+            // Only an existing account can have executed code that wrote.
+            if let Some(account) = self.state.get_mut(&slot.address) {
+                if slot.value.is_zero() {
+                    account.storage.remove(&slot.key);
+                } else {
+                    account.storage.insert(slot.key, slot.value);
+                }
+            }
+        }
         for address in self.destruct.drain() {
             self.state.remove(&address);
         }
@@ -260,17 +319,12 @@ impl<'a> Vm<'a> {
                 }
                 Undo::Nonce(a, n) => self.state.get_mut(&a).unwrap().nonce = n,
                 Undo::Balance(a, b) => self.state.get_mut(&a).unwrap().balance = b,
-                Undo::Slot(a, k, v) => {
-                    let m = &mut self.state.get_mut(&a).unwrap().storage;
-                    restore(m, k, v);
-                }
-                Undo::Transient(k, v) => restore(&mut self.transient, k, v),
+                Undo::Slot(at, v) => self.slots.slots[at as usize].value = v,
+                Undo::Transient(at, v) => self.slots.slots[at as usize].transient = v,
                 Undo::WarmAddress(a) => {
                     self.warm_accounts.remove(&a);
                 }
-                Undo::WarmSlot(k) => {
-                    self.warm_slots.remove(&k);
-                }
+                Undo::WarmSlot(at) => self.slots.slots[at as usize].warm = false,
                 // A reverted nested call passes a RIPEMD touch to its caller.
                 Undo::Touched(a) => {
                     keep_ripemd_touch |= nested && a == short_address(3);
@@ -322,27 +376,16 @@ impl<'a> Vm<'a> {
             self.set_balance(to, self.balance(to) + value);
         }
     }
-    fn load(&self, a: Address, k: U256) -> U256 {
-        self.state
-            .get(&a)
-            .and_then(|x| x.storage.get(&k))
-            .copied()
-            .unwrap_or_default()
-    }
-    fn store(&mut self, a: Address, k: U256, v: U256) {
-        let slots = &mut self.ensure(a).storage;
-        let old = if v.is_zero() {
-            slots.remove(&k)
-        } else {
-            slots.insert(k, v)
-        };
-        self.undo.push(Undo::Slot(a, k, old));
-    }
-    fn delegate(&self, a: Address) -> Option<Address> {
-        if self.fork >= Fork::Prague {
-            delegation(self.code(a))
-        } else {
-            None
+    /// The EIP-7702 delegate of an account and whether the account is dead.
+    fn probe(&self, a: Address) -> (Option<Address>, bool) {
+        match self.state.get(&a) {
+            None => (None, true),
+            Some(account) => (
+                (self.fork >= Fork::Prague)
+                    .then(|| delegation(&account.code))
+                    .flatten(),
+                self.fork >= Fork::Spurious && account.empty(),
+            ),
         }
     }
 
@@ -400,7 +443,9 @@ impl<'a> Vm<'a> {
         input: Buffer<'b>,
         gas: u64,
     ) -> Start<'b> {
-        if ctx.depth > 1024 || transfer.is_some_and(|(from, _, v)| self.balance(from) < v) {
+        if ctx.depth > 1024
+            || transfer.is_some_and(|(from, _, v)| !v.is_zero() && self.balance(from) < v)
+        {
             return Start::Complete(Outcome::fail(gas));
         }
         let cp = self.checkpoint();
@@ -415,8 +460,15 @@ impl<'a> Vm<'a> {
                 _ => Outcome::fail(0),
             }
         } else {
-            let src = self.delegate(code_address).unwrap_or(code_address);
-            let raw = self.state.get(&src).map(|x| &x.code).unwrap_or_default();
+            let mut src = code_address;
+            let mut account = self.state.get(&src);
+            if self.fork >= Fork::Prague {
+                if let Some(target) = account.and_then(|x| delegation(&x.code)) {
+                    src = target;
+                    account = self.state.get(&src);
+                }
+            }
+            let raw = account.map(|x| &x.code).unwrap_or_default();
             if raw.is_empty() {
                 Outcome::ok(gas, Vec::new())
             } else {
@@ -525,7 +577,7 @@ impl<'a> Vm<'a> {
         loop {
             let outcome = match current.execute(self) {
                 Ok(Exit::Enter) => {
-                    let (invocation, resume) = current.child.take().expect("child frame");
+                    let (invocation, resume) = self.child.take().expect("child frame");
                     callers.push((current, completion, resume));
                     (current, completion) = self.enter(invocation);
                     continue;
@@ -549,18 +601,6 @@ impl<'a> Vm<'a> {
         }
     }
 }
-fn restore<K: std::hash::Hash + Eq, V>(
-    m: &mut HashMap<K, V>,
-    k: K,
-    v: Option<V>,
-) {
-    if let Some(v) = v {
-        m.insert(k, v);
-    } else {
-        m.remove(&k);
-    }
-}
-
 pub fn create_address(caller: Address, nonce: u64) -> Address {
     let bytes = nonce.to_be_bytes();
     let first = bytes.iter().position(|x| *x != 0).unwrap_or(8);

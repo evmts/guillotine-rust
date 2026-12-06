@@ -5,10 +5,12 @@
 //! cached top word. That slot is stale until the word is spilled. Words below
 //! it are current. An empty stack parks `sp` on the sentinel slot.
 //!
-//! Each operation is one always-inlined function. The stable build inlines
-//! them into a single dispatch loop. The `nightly-tco` build wraps each in a
-//! `preserve_none` handler that tail-calls its successor, passing the
-//! machine state in registers.
+//! Each operation is one always-inlined function, wrapped in a handler that
+//! ends by calling the handler of the next operation. The `nightly-tco`
+//! build guarantees that call is a jump and passes the whole machine state
+//! in registers. The stable build relies on the optimizer's sibling-call
+//! elimination, keeps the top word in its home slot between operations, and
+//! bounds native stack use at block headers in case the calls are real.
 use super::analysis::{K, Word};
 use super::*;
 use crate::word::{eq, is_zero, lt};
@@ -20,17 +22,23 @@ pub(in crate::vm) struct M {
     t: U256,
 }
 
-/// Position of the operand relative to the first word of an operation.
-const OPERAND: usize = cfg!(feature = "nightly-tco") as usize;
-
 const CONT: u32 = 0;
 const FAIL: u32 = 1;
 const DONE: u32 = 2;
+/// The frame is in sync at a block header. Dispatch again from there.
+#[cfg_attr(feature = "nightly-tco", allow(dead_code))]
+const YIELD: u32 = 3;
+
+/// Native stack a stable dispatch may consume before it unwinds to `run`.
+/// Sibling calls normally consume none. A build that does not turn them into
+/// jumps nests one native frame per operation instead.
+#[cfg(not(feature = "nightly-tco"))]
+const NATIVE_STACK_BUDGET: usize = 32 * 1024;
 
 impl M {
     #[inline(always)]
     unsafe fn word(&self) -> u64 {
-        unsafe { (*self.ip.add(OPERAND)).raw }
+        unsafe { (*self.ip.add(1)).raw }
     }
     #[inline(always)]
     unsafe fn arg(&self) -> u32 {
@@ -39,7 +47,7 @@ impl M {
     #[inline(always)]
     unsafe fn advance(&mut self, kind: K) -> u32 {
         unsafe {
-            self.ip = self.ip.add(1 + (OPERAND & kind.has_operand() as usize));
+            self.ip = self.ip.add(1 + kind.has_operand() as usize);
         }
         CONT
     }
@@ -139,6 +147,15 @@ unsafe fn hdr(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
         let gas = w >> 32;
         if height < need || height + growth > 1024 || m.gas < gas {
             return FAIL;
+        }
+        #[cfg(not(feature = "nightly-tco"))]
+        if native_sp() < f.native_floor {
+            // Park on this header with nothing charged and unwind.
+            m.sp.write(m.t);
+            f.stack.set_len(height as usize);
+            f.gas = m.gas;
+            f.ip = m.ip.offset_from(f.items) as u32;
+            return YIELD;
         }
         m.gas -= gas;
         m.advance(K::Hdr)
@@ -441,6 +458,58 @@ unsafe fn address(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     }
 }
 
+#[inline(always)]
+unsafe fn sload(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    let at = vm.storage_slot(f.ctx.address, m.t);
+    let cost = if vm.fork >= Fork::Berlin {
+        if vm.warm_slot_at(at) { 2100 } else { 100 }
+    } else if vm.fork >= Fork::Istanbul {
+        800
+    } else if vm.fork >= Fork::Tangerine {
+        200
+    } else {
+        50
+    };
+    if m.gas < cost {
+        return FAIL;
+    }
+    m.gas -= cost;
+    m.t = vm.slots.slots[at].value;
+    unsafe { m.advance(K::Sload) }
+}
+/// SSTORE sits between blocks, so it checks its own stack and sees exact gas.
+#[inline(always)]
+unsafe fn sstore_op(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    unsafe {
+        if m.height(f) < 2 {
+            return FAIL;
+        }
+        let (key, value) = (m.t, m.sp.sub(1).read());
+        m.drop_words(2);
+        match sstore(vm, &f.ctx, key, value, m.gas) {
+            Ok(gas) => m.gas = gas,
+            Err(()) => return FAIL,
+        }
+        m.advance(K::Sstore)
+    }
+}
+#[inline(always)]
+unsafe fn tload(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    m.t = vm.transient(f.ctx.address, m.t);
+    unsafe { m.advance(K::Tload) }
+}
+#[inline(always)]
+unsafe fn tstore(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    if f.ctx.read_only {
+        return FAIL;
+    }
+    unsafe {
+        vm.set_transient(f.ctx.address, m.t, m.sp.sub(1).read());
+        m.drop_words(2);
+        m.advance(K::Tstore)
+    }
+}
+
 /// The operation table, handed to whichever dispatcher this build uses.
 macro_rules! operations {
     ($dispatcher:ident) => {
@@ -539,58 +608,80 @@ macro_rules! operations {
             CallValue => callvalue,
             Caller => caller,
             Address => address,
+            Sload => sload,
+            Sstore => sstore_op,
+            Tload => tload,
+            Tstore => tstore,
         }
     };
 }
-
-#[cfg(not(feature = "nightly-tco"))]
-macro_rules! dispatch_loop {
-    ($($kind:ident => $op:expr,)*) => {
-        unsafe fn dispatch(mut m: M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
-            loop {
-                // SAFETY: the analyzer writes a valid operation into the low
-                // byte of every word, and every path ends in a `Step` exit.
-                let code = unsafe {
-                    let kind: K = std::mem::transmute((*m.ip).raw as u8);
-                    match kind {
-                        $(K::$kind => $op(&mut m, f, vm),)*
-                    }
-                };
-                if code != CONT {
-                    return code;
-                }
-            }
-        }
-    };
-}
-#[cfg(not(feature = "nightly-tco"))]
-operations!(dispatch_loop);
 
 #[cfg(feature = "nightly-tco")]
 #[path = "threaded.rs"]
-mod threaded;
-#[cfg(feature = "nightly-tco")]
-use threaded::dispatch;
-#[cfg(feature = "nightly-tco")]
-pub(in crate::vm) use threaded::{Handler, handler};
+mod dispatcher;
+#[cfg(not(feature = "nightly-tco"))]
+#[path = "sibling.rs"]
+mod dispatcher;
+use dispatcher::dispatch;
+pub(in crate::vm) use dispatcher::{Handler, handler};
+
+/// Current native stack pointer, or a close approximation of it.
+#[cfg(not(feature = "nightly-tco"))]
+#[inline(always)]
+fn native_sp() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sp: usize;
+        // SAFETY: reads a register and touches neither memory nor flags.
+        unsafe {
+            std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let sp: usize;
+        // SAFETY: as above.
+        unsafe {
+            std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        #[inline(never)]
+        fn probe() -> usize {
+            let marker = 0u8;
+            std::hint::black_box(&marker) as *const u8 as usize
+        }
+        probe()
+    }
+}
 
 /// Run the frame's schedule from its saved cursor up to the next exit.
 pub(super) fn run(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Exit> {
-    // SAFETY: the frame holds its schedule alive, `ip` names an operation
-    // boundary, and the stack holds `len` initialized words above a sentinel.
-    let code = unsafe {
-        let sp = f.stack.base().add(f.stack.len()).sub(1);
-        let m = M {
-            ip: f.items.add(f.ip as usize),
-            sp,
-            gas: f.gas,
-            t: sp.read(),
+    loop {
+        #[cfg(not(feature = "nightly-tco"))]
+        {
+            f.native_floor = native_sp().saturating_sub(NATIVE_STACK_BUDGET);
+        }
+        // SAFETY: the frame holds its schedule alive, `ip` names an operation
+        // boundary, and the stack holds `len` initialized words above a
+        // sentinel.
+        let code = unsafe {
+            let sp = f.stack.base().add(f.stack.len()).sub(1);
+            let m = M {
+                ip: f.items.add(f.ip as usize),
+                sp,
+                gas: f.gas,
+                t: sp.read(),
+            };
+            dispatch(m, f, vm)
         };
-        dispatch(m, f, vm)
-    };
-    if code == DONE {
-        Ok(f.pending.take().expect("exit recorded by step"))
-    } else {
-        Err(())
+        match code {
+            DONE => return Ok(f.pending.take().expect("exit recorded by step")),
+            YIELD => continue,
+            _ => return Err(()),
+        }
     }
 }

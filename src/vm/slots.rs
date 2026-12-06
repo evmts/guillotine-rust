@@ -1,0 +1,93 @@
+//! Per-transaction slot table. One probe finds a slot's current value, its
+//! value at the start of the transaction, its transient value and its
+//! EIP-2929 warmth. Undo records name a slot by index, so a revert never
+//! hashes. Persistent values reach the world state when the transaction
+//! finishes.
+use alloy_primitives::{Address, U256, map::HashMap};
+
+pub(super) struct Slot {
+    pub address: Address,
+    pub key: U256,
+    pub value: U256,
+    pub original: U256,
+    pub transient: U256,
+    /// `value` and `original` have been read from the world state.
+    pub loaded: bool,
+    pub warm: bool,
+}
+
+const MEMO: usize = 64;
+
+pub(super) struct SlotTable {
+    pub slots: Vec<Slot>,
+    index: HashMap<(Address, U256), u32>,
+    /// Direct-mapped cache of recently used slot indices.
+    memo: [u32; MEMO],
+}
+
+impl Default for SlotTable {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            index: HashMap::default(),
+            memo: [u32::MAX; MEMO],
+        }
+    }
+}
+
+impl SlotTable {
+    /// Index of the slot, creating an unloaded cold entry on first use.
+    #[inline]
+    pub fn find(&mut self, address: Address, key: U256) -> usize {
+        let [a, b, c, d] = *key.as_limbs();
+        let tail = u64::from_le_bytes(address[12..].try_into().unwrap());
+        let mixed = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47) ^ tail;
+        let line = (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        let hit = self.memo[line] as usize;
+        if let Some(slot) = self.slots.get(hit) {
+            if slot.key == key && slot.address == address {
+                return hit;
+            }
+        }
+        self.find_slow(address, key, line)
+    }
+
+    #[inline(never)]
+    fn find_slow(&mut self, address: Address, key: U256, line: usize) -> usize {
+        let next = self.slots.len() as u32;
+        let at = *self.index.entry((address, key)).or_insert(next);
+        if at == next {
+            self.slots.push(Slot {
+                address,
+                key,
+                value: U256::ZERO,
+                original: U256::ZERO,
+                transient: U256::ZERO,
+                loaded: false,
+                warm: false,
+            });
+        }
+        self.memo[line] = at;
+        at as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indices_are_stable_across_memo_eviction() {
+        let mut table = SlotTable::default();
+        let address = Address::from([7; 20]);
+        let first: Vec<_> = (0..1000u64)
+            .map(|k| table.find(address, U256::from(k)))
+            .collect();
+        assert_eq!(first, (0..1000).collect::<Vec<_>>());
+        for k in (0..1000u64).rev() {
+            assert_eq!(table.find(address, U256::from(k)), k as usize);
+        }
+        assert_eq!(table.find(Address::from([8; 20]), U256::ZERO), 1000);
+        assert_eq!(table.find(address, U256::from(1) << 200), 1001);
+    }
+}

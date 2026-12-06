@@ -65,24 +65,29 @@ fn padded<const N: usize>(input: &[u8]) -> [u8; N] {
 }
 
 fn ecrecover(input: &[u8]) -> Option<Vec<u8>> {
-    use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+    use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+    use secp256k1::{Message, Secp256k1, VerifyOnly};
+    static CONTEXT: std::sync::OnceLock<Secp256k1<VerifyOnly>> = std::sync::OnceLock::new();
     let data = padded::<128>(input);
     if data[32..63] != [0; 31] {
         return None;
     }
-    let mut parity = match data[63] {
+    let parity = match data[63] {
         27 => 0,
         28 => 1,
         _ => return None,
     };
-    let mut sig = Signature::from_slice(&data[64..]).ok()?;
-    if let Some(low) = sig.normalize_s() {
-        sig = low;
-        parity ^= 1;
-    }
-    let pk = VerifyingKey::recover_from_prehash(&data[..32], &sig, RecoveryId::from_byte(parity)?)
+    // Parsing rejects r or s at or above the group order. Recovery rejects
+    // zero scalars and accepts either half of the s range, as the precompile
+    // requires.
+    let signature =
+        RecoverableSignature::from_compact(&data[64..], RecoveryId::from_u8_masked(parity)).ok()?;
+    let digest: [u8; 32] = data[..32].try_into().unwrap();
+    let key = CONTEXT
+        .get_or_init(Secp256k1::verification_only)
+        .recover_ecdsa(Message::from_digest(digest), &signature)
         .ok()?;
-    let mut output = keccak256(&pk.to_encoded_point(false).as_bytes()[1..]).to_vec();
+    let mut output = keccak256(&key.serialize_uncompressed()[1..]).to_vec();
     output[..12].fill(0);
     Some(output)
 }
@@ -178,6 +183,42 @@ mod tests {
             Some(Ok((3000, vec![])))
         );
     }
+    #[test]
+    fn ecrecover_known_vector_high_s_and_invalid_scalars() {
+        // The canonical precompile vector used by the execution specs.
+        let mut input = hex::decode(concat!(
+            "456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3",
+            "000000000000000000000000000000000000000000000000000000000000001c",
+            "9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608",
+            "4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada"
+        ))
+        .unwrap();
+        let run = |input: &[u8]| execute(Fork::Osaka, addr(1), input, 3000).unwrap().unwrap().1;
+        assert_eq!(
+            hex::encode(run(&input)),
+            "0000000000000000000000007156526fbd7a3c72969b54f64e42c10fbb768c8a"
+        );
+        // Negating s and flipping the parity names the same key.
+        let order = alloy_primitives::U256::from_be_slice(&alloy_primitives::hex!(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+        ));
+        let s = alloy_primitives::U256::from_be_slice(&input[96..]);
+        let mut high = input.clone();
+        high[96..].copy_from_slice(&(order - s).to_be_bytes::<32>());
+        high[63] = 27;
+        assert_eq!(run(&high), run(&input));
+        // Scalars of zero or the group order, and other v values, give no output.
+        input[96..].copy_from_slice(&order.to_be_bytes::<32>());
+        assert!(run(&input).is_empty());
+        input[96..].fill(0);
+        assert!(run(&input).is_empty());
+        high[63] = 29;
+        assert!(run(&high).is_empty());
+        high[63] = 27;
+        high[32] = 1;
+        assert!(run(&high).is_empty());
+    }
+
     #[test]
     fn modular_exponentiation_repricing_and_padding() {
         let mut input = vec![0; 96];

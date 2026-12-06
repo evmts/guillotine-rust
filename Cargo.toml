@@ -23,6 +23,7 @@ ark-ff = "0.5"
 blst = "0.3"
 c-kzg = "2"
 p256 = { version = "0.13", features = ["ecdsa"] }
+secp256k1 = { version = "0.31", features = ["recovery"] }
 sha2 = "0.10"
 ripemd = "0.1"
 
