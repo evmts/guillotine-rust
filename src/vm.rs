@@ -273,7 +273,7 @@ impl<'a> Vm<'a> {
     /// world state. Storage written through `call` or `create` is visible in
     /// `state` only after this.
     pub fn finish(&mut self) {
-        for slot in std::mem::take(&mut self.slots).slots {
+        for slot in &self.slots.slots {
             if slot.value == slot.original {
                 continue;
             }
@@ -296,6 +296,30 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        self.touched.clear();
+        self.slots.clear();
+        self.undo.clear();
+    }
+
+    /// Install a code cache, adopting the journal storage it kept from an
+    /// earlier transaction. Call before executing anything.
+    pub fn attach_cache(&mut self, cache: &mut CodeCache) {
+        std::mem::swap(&mut self.cache, cache);
+        if let Some(scratch) = self.cache.scratch.take() {
+            debug_assert!(self.undo.is_empty() && self.slots.slots.is_empty());
+            (self.undo, self.slots, self.touched) = (scratch.undo, scratch.slots, scratch.touched);
+        }
+    }
+
+    /// Hand the code cache back after `finish`, with the emptied journal
+    /// storage for the next transaction.
+    pub fn detach_cache(&mut self, cache: &mut CodeCache) {
+        self.cache.scratch = Some(analysis::Scratch {
+            undo: std::mem::take(&mut self.undo),
+            slots: std::mem::take(&mut self.slots),
+            touched: std::mem::take(&mut self.touched),
+        });
+        std::mem::swap(&mut self.cache, cache);
     }
 
     fn checkpoint(&self) -> Checkpoint {

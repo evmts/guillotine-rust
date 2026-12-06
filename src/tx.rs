@@ -383,7 +383,7 @@ pub fn apply_cached(
     frame_env.gas_price = v.price;
     frame_env.blob_hashes.clone_from(&tx.blob_hashes);
     let mut vm = Vm::new(fork, state, frame_env);
-    std::mem::swap(&mut vm.cache, cache);
+    vm.attach_cache(cache);
     for (address, slots) in &tx.access_list {
         vm.warm_address(*address);
         for slot in slots {
@@ -421,7 +421,7 @@ pub fn apply_cached(
     vm.state.entry(env.coinbase).or_default().balance += v.tip * U256::from(gas_used);
     vm.touch(env.coinbase);
     vm.finish();
-    std::mem::swap(&mut vm.cache, cache);
+    vm.detach_cache(cache);
     Ok(Receipt {
         success: outcome.success,
         gas_used,

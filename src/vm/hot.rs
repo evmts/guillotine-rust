@@ -49,11 +49,9 @@ impl M {
     }
     #[inline(always)]
     unsafe fn advance(&mut self, kind: K) -> u32 {
-        unsafe {
-            // Tier 0 passes a bytecode cursor through here and discards the
-            // result, so the addition must not assume it stays in bounds.
-            self.ip = self.ip.wrapping_add(1 + kind.has_operand() as usize);
-        }
+        // Tier 0 passes a bytecode cursor through here and discards the
+        // result, so the addition must not assume it stays in bounds.
+        self.ip = self.ip.wrapping_add(1 + kind.has_operand() as usize);
         CONT
     }
     #[inline(always)]

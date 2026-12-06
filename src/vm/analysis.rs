@@ -26,7 +26,7 @@ pub enum Tiering {
 impl Tiering {
     fn entries(self, len: usize) -> u32 {
         match self {
-            Self::Adaptive => 2 + (len / 512) as u32,
+            Self::Adaptive => 2 + (len / 128) as u32,
             Self::Eager => 2,
             Self::FirstJump => u32::MAX,
         }
@@ -35,7 +35,10 @@ impl Tiering {
     pub(super) fn jumps(self, len: usize) -> u32 {
         match self {
             Self::FirstJump => 1,
-            _ => 24 + (len / 8) as u32,
+            // Tier 1 saves a few nanoseconds per jump over Tier 0 and
+            // analysis costs a few per code byte, so a frame breaks even
+            // after about one taken jump per byte.
+            _ => 32 + len as u32,
         }
     }
 }
@@ -45,6 +48,14 @@ pub struct CodeCache {
     entries: HashMap<Address, Entry>,
     pub(super) frames: Vec<(Stack, Vec<u8>)>,
     pub(super) tiering: Tiering,
+    /// Journal and slot table storage kept between transactions.
+    pub(super) scratch: Option<Scratch>,
+}
+
+pub(super) struct Scratch {
+    pub undo: Vec<Undo>,
+    pub slots: super::slots::SlotTable,
+    pub touched: alloy_primitives::map::HashSet<Address>,
 }
 struct Entry {
     raw: Bytes,
@@ -145,13 +156,22 @@ impl JumpMap {
 /// reaches it. Step backwards over every byte that could be such a PUSH until
 /// one position has no candidate. That position starts an instruction, and
 /// decoding forward from it settles the target.
-#[derive(Default)]
 pub(super) struct ColdJumps {
-    seen: [u32; 8],
-    count: u8,
+    /// Direct-mapped cache of proven destinations, stored as `pc + 1`.
+    seen: [u32; SEEN],
     map: Option<Box<JumpMap>>,
 }
+const SEEN: usize = 64;
 const BACKSTEPS: usize = 64;
+
+impl Default for ColdJumps {
+    fn default() -> Self {
+        Self {
+            seen: [0; SEEN],
+            map: None,
+        }
+    }
+}
 
 impl ColdJumps {
     #[inline]
@@ -159,15 +179,19 @@ impl ColdJumps {
         if code.get(pc) != Some(&0x5b) {
             return false;
         }
-        let key = pc as u32;
-        let known = usize::from(self.count).min(8);
-        if self.seen[..known].contains(&key) {
+        let key = pc as u32 + 1;
+        let line = ((pc as u32).wrapping_mul(0x9e37_79b1) >> 26) as usize;
+        if self.seen[line] == key {
             return true;
         }
-        self.prove(code, pc, key)
+        let valid = self.prove(code, pc);
+        if valid {
+            self.seen[line] = key;
+        }
+        valid
     }
     #[inline(never)]
-    fn prove(&mut self, code: &[u8], pc: usize, key: u32) -> bool {
+    fn prove(&mut self, code: &[u8], pc: usize) -> bool {
         if let Some(map) = &mut self.map {
             return map.scan_through(code, pc);
         }
@@ -180,12 +204,7 @@ impl ColdJumps {
         while at < pc {
             at += 1 + push_len(code[at]);
         }
-        if at != pc {
-            return false;
-        }
-        self.seen[usize::from(self.count) % 8] = key;
-        self.count = if self.count == 15 { 8 } else { self.count + 1 };
-        true
+        at == pc
     }
 }
 

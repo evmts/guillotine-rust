@@ -36,6 +36,13 @@ impl Default for SlotTable {
 }
 
 impl SlotTable {
+    /// Forget every slot and keep the allocations.
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.index.clear();
+        self.memo = [u32::MAX; MEMO];
+    }
+
     /// Index of the slot, creating an unloaded cold entry on first use.
     #[inline]
     pub fn find(&mut self, address: Address, key: U256) -> usize {
