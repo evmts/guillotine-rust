@@ -1101,6 +1101,7 @@ dependencies = [
  "ark-ff 0.5.0",
  "blst",
  "c-kzg",
+ "hashbrown 0.17.2",
  "hex",
  "k256",
  "num-bigint",

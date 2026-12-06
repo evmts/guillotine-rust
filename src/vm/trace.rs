@@ -97,6 +97,13 @@ impl Recorder {
             .err();
     }
     pub(super) fn opcode(&mut self, op: u8) {
+        // Undefined bytes share the canonical INVALID mnemonic in both
+        // histograms. Step traces still carry the original byte.
+        let op = if NAMES[usize::from(op)] == "INVALID" {
+            0xfe
+        } else {
+            op
+        };
         self.steps += 1;
         self.opcodes[usize::from(op)] += 1;
         self.history = ((self.history << 8) | u32::from(op)) & 0xffffff;
@@ -162,6 +169,10 @@ impl Recorder {
 
 fn fusion_name(k: K) -> Option<&'static str> {
     Some(match k {
+        K::PushRun => "MULTI_PUSH",
+        K::DupImmLtJump => "DUP_PUSH_LT_PUSH_JUMPI",
+        K::DupImmGtJump => "DUP_PUSH_GT_PUSH_JUMPI",
+        K::DupImmEqJump => "DUP_PUSH_EQ_PUSH_JUMPI",
         K::ConstDupAddMod => "PUSH_DUP_DUP_ADDMOD",
         K::ConstDupMulMod => "PUSH_DUP_DUP_MULMOD",
         K::ConstSwapAddMod => "PUSH_SWAP2_ADDMOD",
@@ -247,3 +258,21 @@ const NAMES: [&str; 256] = [
     "CREATE", "CALL", "CALLCODE", "RETURN", "DELEGATECALL", "CREATE2", "INVALID", "INVALID",
     "INVALID", "INVALID", "STATICCALL", "INVALID", "INVALID", "REVERT", "INVALID", "SELFDESTRUCT",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn undefined_bytes_share_the_invalid_histogram_entry() {
+        let mut recorder = Recorder::profile();
+        for op in [0xfe, 0xef, 0x0c, 0xfe] {
+            recorder.opcode(op);
+        }
+        let counters = recorder.counters(Fork::Osaka);
+        assert_eq!(counters["top_opcodes"], json!([["INVALID", 4]]));
+        assert_eq!(
+            counters["top_trigrams"],
+            json!([["INVALID,INVALID,INVALID", 2]])
+        );
+    }
+}

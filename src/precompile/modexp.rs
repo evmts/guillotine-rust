@@ -41,14 +41,25 @@ pub(super) fn run(fork: Fork, input: &[u8], gas: u64) -> Output {
     if let Some(mod_start) = a.checked_add(e).filter(|&i| i < args.len() && m > 0) {
         // Small moduli need no heap-backed arithmetic. The exponent and
         // base are present in full when the modulus begins within the input.
-        if m <= 8 && a <= 8 {
-            let base = args[..a].iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
-            let bytes = &args[mod_start..][..m.min(args.len() - mod_start)];
-            let modulus =
-                bytes.iter().fold(0u64, |v, &b| v << 8 | u64::from(b)) << (8 * (m - bytes.len()));
+        let scalar = |bytes: &[u8], padded_len: usize| -> Option<u64> {
+            let start = bytes.iter().position(|b| *b != 0)?;
+            let width = padded_len - start;
+            if width > 8 {
+                return None;
+            }
+            let mut word = [0; 8];
+            word[8 - width..8 - width + bytes.len() - start].copy_from_slice(&bytes[start..]);
+            Some(u64::from_be_bytes(word))
+        };
+        let mod_bytes = &args[mod_start..][..m.min(args.len() - mod_start)];
+        if let Some(modulus) = scalar(mod_bytes, m) {
             if modulus > 1 {
                 let modulus = u128::from(modulus);
-                let base = u128::from(base) % modulus;
+                let base = scalar(&args[..a], a).map(u128::from).unwrap_or_else(|| {
+                    args[..a]
+                        .iter()
+                        .fold(0u128, |acc, b| (acc * 256 + u128::from(*b)) % modulus)
+                }) % modulus;
                 let mut result = 1u128;
                 for &byte in args[a..mod_start].iter().skip_while(|b| **b == 0) {
                     for bit in (0..8).rev() {
@@ -58,7 +69,8 @@ pub(super) fn run(fork: Fork, input: &[u8], gas: u64) -> Output {
                         }
                     }
                 }
-                output.copy_from_slice(&(result as u64).to_be_bytes()[8 - m..]);
+                let n = m.min(8);
+                output[m - n..].copy_from_slice(&(result as u64).to_be_bytes()[8 - n..]);
             }
             return Ok((cost as u64, output));
         }
@@ -68,7 +80,25 @@ pub(super) fn run(fork: Fork, input: &[u8], gas: u64) -> Output {
         };
         let modulus = read(mod_start, m);
         if modulus != BigUint::ZERO {
-            let value = read(0, a).modpow(&read(a, e), &modulus).to_bytes_be();
+            let base = read(0, a);
+            let exponent = read(a, e);
+            let value = if exponent.bits() > 0 && exponent.bits() <= 32 {
+                // One squaring per exponent bit after the leading one. Public
+                // RSA exponents need only one or two extra multiplications.
+                let exp = exponent.iter_u32_digits().next().unwrap();
+                let base = base % &modulus;
+                let mut acc = base.clone();
+                for bit in (0..31 - exp.leading_zeros()).rev() {
+                    acc = (&acc * &acc) % &modulus;
+                    if exp >> bit & 1 != 0 {
+                        acc = acc * &base % &modulus;
+                    }
+                }
+                acc
+            } else {
+                base.modpow(&exponent, &modulus)
+            }
+            .to_bytes_be();
             output[m - value.len()..].copy_from_slice(&value);
         }
     }

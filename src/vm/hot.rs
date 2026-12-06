@@ -410,6 +410,38 @@ unsafe fn peek(m: &M, below: usize) -> U256 {
 }
 
 #[inline(always)]
+unsafe fn push_run(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let count = m.word() as u8 as usize;
+        let values = f.immediates.add(m.arg() as usize);
+        m.sp.write(m.t);
+        std::ptr::copy_nonoverlapping(values, m.sp.add(1), count - 1);
+        m.sp = m.sp.add(count);
+        m.t = *values.add(count - 1);
+        m.advance(K::PushRun)
+    }
+}
+
+#[inline(always)]
+unsafe fn dup_imm_branch<const OP: u8>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let args = m.word() as u32;
+        let value = peek(m, (args & 255) as usize);
+        let k = U256::from(args >> 8);
+        let taken = match OP {
+            0x10 => lt(k, value),
+            0x11 => lt(value, k),
+            _ => eq(k, value),
+        };
+        if taken {
+            m.jump_static()
+        } else {
+            m.advance(K::DupImmLtJump)
+        }
+    }
+}
+
+#[inline(always)]
 unsafe fn const_mod<const OP: u8, const DUP: bool>(
     m: &mut M,
     f: &mut Frame<'_>,
@@ -760,6 +792,10 @@ macro_rules! operations {
             LtJumpI => compare_jumpi::<0x10>,
             GtJumpI => compare_jumpi::<0x11>,
             EqJumpI => compare_jumpi::<0x14>,
+            PushRun => push_run,
+            DupImmLtJump => dup_imm_branch::<0x10>,
+            DupImmGtJump => dup_imm_branch::<0x11>,
+            DupImmEqJump => dup_imm_branch::<0x14>,
             PushS => push_s,
             PushW => push_w,
             Pop => pop,
@@ -1334,7 +1370,7 @@ unsafe fn cold_land(m: &mut M, f: &mut Frame<'_>, target: U256) -> u32 {
         return FAIL;
     }
     m.ip = f.code_start.wrapping_add(pc).cast();
-    if f.jumps.as_deref_mut().unwrap().arrive(pc, &mut f.patience) {
+    if f.ready_for_tier(pc) {
         unsafe { cold_sync(m, f) };
         return PROMOTE;
     }
@@ -1483,10 +1519,7 @@ pub(super) fn profile(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Exit> {
             let ip = machine.ip.offset_from(f.items) as usize;
             let kind = f.schedule.as_ref().unwrap().kinds[ip];
             if kind == K::Land
-                && !f
-                    .links
-                    .as_deref()
-                    .is_some_and(|l| l.contains_key(&(machine.arg() as usize)))
+                && !f.known_region(machine.arg() as usize)
                 && f.needs_proof(machine.arg() as usize)
             {
                 vm.cache.recorder().proof();
@@ -1497,7 +1530,7 @@ pub(super) fn profile(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Exit> {
                 if let Ok(pc) = usize::try_from(machine.t) {
                     if f.schedule.as_ref().unwrap().target(pc).is_none()
                         && f.schedule.as_ref().unwrap().partial
-                        && !f.links.as_deref().is_some_and(|l| l.contains_key(&pc))
+                        && !f.known_region(pc)
                         && f.needs_proof(pc)
                     {
                         vm.cache.recorder().proof();

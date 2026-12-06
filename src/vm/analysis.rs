@@ -7,6 +7,7 @@
 use super::stack::Stack;
 use super::*;
 use alloy_primitives::map::HashMap;
+use std::{cell::RefCell, ptr::NonNull};
 
 /// When a contract moves from the raw Tier 0 interpreter to its schedule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +54,7 @@ impl Tiering {
 #[derive(Default)]
 pub struct CodeCache {
     entries: HashMap<Address, Box<Entry>>,
+    profile_entries: HashMap<Address, Box<Entry>>,
     // A suspended frame may still refer to an evicted code image.
     pub(super) retired: Vec<Box<Entry>>,
     diagnostic: Option<Box<trace::Recorder>>,
@@ -73,7 +75,8 @@ pub(super) struct Entry {
     fork: Fork,
     entered: u32,
     schedule: Option<Arc<Schedule>>,
-    regions: Vec<Arc<Schedule>>,
+    directory: Option<Box<RefCell<RegionDirectory>>>,
+    retired_plans: Vec<Arc<Schedule>>,
 }
 
 impl Entry {
@@ -83,13 +86,55 @@ impl Entry {
     }
 }
 
+/// One immutable-code image owns all of its compiled regions. Only its proven
+/// destinations are indexed, independently of the span of the contract.
+#[derive(Default)]
+pub(super) struct RegionDirectory {
+    plans: Vec<Arc<Schedule>>,
+    targets: HashMap<u32, (u32, u32)>,
+}
+pub(super) type DirectoryHandle = NonNull<RefCell<RegionDirectory>>;
+
+impl RegionDirectory {
+    fn insert(&mut self, plan: Arc<Schedule>) {
+        let index = self.plans.len() as u32;
+        for &pc in &plan.destinations {
+            self.targets
+                .insert(pc, (index, plan.jump_ip[pc as usize - plan.base]));
+        }
+        self.plans.push(plan);
+    }
+    pub fn lookup(handle: DirectoryHandle, pc: usize) -> Option<(Plan, u32)> {
+        // SAFETY: the directory is separately boxed and its entry is retained
+        // throughout the drive. All updates go through shared RefCell access.
+        let directory = unsafe { handle.as_ref() }.borrow();
+        let &(region, ip) = directory.targets.get(&u32::try_from(pc).ok()?)?;
+        Some((
+            Plan::Cached(
+                NonNull::from(&*directory.plans[region as usize]),
+                Some(handle),
+            ),
+            ip,
+        ))
+    }
+}
+
 pub(super) enum Plan {
-    Cached(std::ptr::NonNull<Schedule>),
+    Cached(NonNull<Schedule>, Option<DirectoryHandle>),
     Owned(Arc<Schedule>),
 }
-impl Plan {
-    fn cached(plan: &Schedule) -> Self {
-        Self::Cached(std::ptr::NonNull::from(plan))
+impl Entry {
+    fn handle(&self, plan: &Schedule) -> Plan {
+        Plan::Cached(
+            NonNull::from(plan),
+            self.directory.as_deref().map(NonNull::from),
+        )
+    }
+    fn index_region(&mut self, plan: Arc<Schedule>) {
+        self.directory
+            .get_or_insert_with(Box::default)
+            .borrow_mut()
+            .insert(plan);
     }
 }
 impl std::ops::Deref for Plan {
@@ -98,7 +143,7 @@ impl std::ops::Deref for Plan {
         match self {
             // Each schedule is immutable and separately allocated. Replacements
             // move to regions or retired; only the outer drive releases them.
-            Self::Cached(ptr) => unsafe { ptr.as_ref() },
+            Self::Cached(ptr, _) => unsafe { ptr.as_ref() },
             Self::Owned(plan) => plan,
         }
     }
@@ -114,6 +159,15 @@ impl CodeCache {
     pub fn recorder(&mut self) -> &mut trace::Recorder {
         self.diagnostic.as_deref_mut().expect("diagnostic cache")
     }
+    /// Profiled schedules include dispatch metadata. Isolate them even when
+    /// a caller uses one cache for both timed and diagnostic transactions.
+    pub(crate) fn with_profile_entries<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        std::mem::swap(&mut self.entries, &mut self.profile_entries);
+        let result = f(self);
+        std::mem::swap(&mut self.entries, &mut self.profile_entries);
+        result
+    }
+
     pub fn with_tiering(tiering: Tiering) -> Self {
         Self {
             tiering,
@@ -138,31 +192,33 @@ impl CodeCache {
                 && raw.len() == e.raw.len()
                 && (raw.as_ptr() == e.raw.as_ptr() || raw == &e.raw)
             {
-                if e.schedule.as_ref().is_none_or(|plan| {
-                    (self.tiering == Tiering::Eager && plan.partial)
-                        || (MODE == 2 && plan.kinds.is_empty())
-                }) {
+                if e.schedule
+                    .as_ref()
+                    .is_none_or(|plan| self.tiering == Tiering::Eager && plan.partial)
+                {
                     e.entered = e.entered.saturating_add(1);
-                    if e.entered >= self.tiering.entries(raw.len())
-                        || (MODE == 2 && e.schedule.is_some())
-                    {
+                    if e.entered >= self.tiering.entries(raw.len()) {
                         if MODE == 2 {
                             self.diagnostic.as_deref_mut().unwrap().promotion();
                         }
                         if let Some(previous) = e.schedule.take() {
-                            e.regions.push(previous);
+                            e.retired_plans.push(previous);
                         }
-                        e.schedule = Some(Arc::new(Schedule::build::<MODE>(
+                        let plan = Arc::new(Schedule::build::<MODE>(
                             raw,
                             fork,
                             0,
                             self.tiering == Tiering::Adaptive && raw.len() > REGION_BYTES,
                             None,
                             &mut self.diagnostic,
-                        )));
+                        ));
+                        if plan.partial {
+                            e.index_region(Arc::clone(&plan));
+                        }
+                        e.schedule = Some(plan);
                     }
                 }
-                return (e.buffer(), e.schedule.as_deref().map(Plan::cached));
+                return (e.buffer(), e.schedule.as_deref().map(|plan| e.handle(plan)));
             }
         }
         let entry = Box::new(Entry {
@@ -170,7 +226,8 @@ impl CodeCache {
             fork,
             entered: 1,
             schedule: None,
-            regions: Vec::new(),
+            directory: None,
+            retired_plans: Vec::new(),
         });
         let buffer = entry.buffer();
         if let Some(previous) = self.entries.insert(at, entry) {
@@ -192,13 +249,15 @@ impl CodeCache {
         let partial = code.len() > REGION_BYTES && self.tiering != Tiering::Eager;
         if let Some(e) = at.and_then(|at| self.entries.get_mut(&at)) {
             if e.fork == fork && e.raw.as_ptr() == code.as_ptr() && e.raw.len() == code.len() {
-                if let Some(plan) = e
-                    .schedule
-                    .iter()
-                    .chain(&e.regions)
-                    .find(|s| (MODE != 2 || !s.kinds.is_empty()) && s.target(pc).is_some())
+                if let Some(plan) = e.schedule.as_deref().filter(|p| p.target(pc).is_some()) {
+                    return e.handle(plan);
+                }
+                if let Some((plan, _)) = e
+                    .directory
+                    .as_deref()
+                    .and_then(|d| RegionDirectory::lookup(NonNull::from(d), pc))
                 {
-                    return Plan::cached(plan);
+                    return plan;
                 }
                 let plan = Arc::new(Schedule::build::<MODE>(
                     code,
@@ -208,15 +267,15 @@ impl CodeCache {
                     Some(recent),
                     &mut self.diagnostic,
                 ));
-                let handle = Plan::cached(&plan);
+
                 if partial {
-                    e.regions.push(plan);
+                    e.index_region(Arc::clone(&plan));
                 } else {
-                    if let Some(previous) = e.schedule.replace(plan) {
-                        e.regions.push(previous);
+                    if let Some(previous) = e.schedule.replace(Arc::clone(&plan)) {
+                        e.retired_plans.push(previous);
                     }
                 }
-                return handle;
+                return e.handle(&plan);
             }
         }
         Plan::Owned(Arc::new(Schedule::build::<MODE>(
@@ -268,6 +327,7 @@ pub(super) struct ColdJumps {
     /// Direct-mapped cache of proven destinations, stored as `pc + 1`.
     seen: [u32; SEEN],
     visits: [u8; SEEN],
+    proven: u8,
     map: Option<Box<JumpMap>>,
 }
 const SEEN: usize = 64;
@@ -278,6 +338,7 @@ impl Default for ColdJumps {
         Self {
             seen: [0; SEEN],
             visits: [0; SEEN],
+            proven: 0,
             map: None,
         }
     }
@@ -292,7 +353,10 @@ impl ColdJumps {
         if *patience == REGION_VISITS {
             let line = ((pc as u32).wrapping_mul(0x9e37_79b1) >> 26) as usize;
             self.visits[line] = self.visits[line].saturating_add(1);
-            if self.visits[line] < 3 {
+            // In large, branch-heavy contracts a shared internal helper can
+            // get three visits during a single straight-line transaction.
+            // Require more reuse as the working set of targets grows.
+            if self.visits[line] < (self.proven / 3).clamp(3, 48) {
                 return false;
             }
             *patience = 0;
@@ -317,6 +381,9 @@ impl ColdJumps {
         }
         let valid = self.prove(code, pc);
         if valid {
+            if code.len() > REGION_BYTES {
+                self.proven = self.proven.saturating_add(1);
+            }
             self.seen[line] = key;
             self.visits[line] = 0;
         }
@@ -424,7 +491,7 @@ pub(super) enum K {
     PushAdd, PushSub, PushMul, PushDiv, PushAnd, PushOr, PushShl, PushShr,
     PushLt, PushGt, PushEq, Mask160,
     ConstDupAddMod, ConstDupMulMod, ConstSwapAddMod, ConstSwapMulMod,
-    Hash, Msize, Gas, Countdown, PushXor, WideAdd, WideAnd, WideOr, WideXor, DupShiftXor,
+    Hash, Msize, Gas, PushRun, DupImmLtJump, DupImmGtJump, DupImmEqJump, Countdown, PushXor, WideAdd, WideAnd, WideOr, WideXor, DupShiftXor,
     LoadSar, DupAddLoad, DupSwapMul, DupSwapAdd, ConstDiv, DupLtJump, DupGtJump, DupEqJump,
     Mload, Mstore, Mstore8, PushMload, PushMstore,
     CallDataLoad, CallDataSize, CallValue, Caller, Address,
@@ -440,6 +507,10 @@ impl K {
             K::Hdr
                 | K::Leave
                 | K::Land
+                | K::PushRun
+                | K::DupImmLtJump
+                | K::DupImmGtJump
+                | K::DupImmEqJump
                 | K::Countdown
                 | K::PushXor
                 | K::ConstDupAddMod
@@ -807,9 +878,12 @@ impl Schedule {
                     recent
                         .seen
                         .iter()
-                        .filter_map(|key| key.checked_sub(1))
+                        .zip(&recent.visits)
+                        .filter(|(_, visits)| **visits >= 2)
+                        .filter_map(|(key, _)| key.checked_sub(1))
                         .map(|pc| pc as usize)
-                        .filter(|pc| pc.abs_diff(start) <= 32768),
+                        .filter(|pc| pc.abs_diff(start) <= 1024)
+                        .take(7),
                 );
             }
             seeds.sort_unstable();
@@ -903,6 +977,7 @@ impl Schedule {
                 b.open();
                 b.account_op(op, fork);
                 let next = pc + 1 + n;
+                let after_push = next + 1 + at(next).map_or(0, push_len);
                 match op {
                     0x90..=0x9e
                         if matches!(code.get(next..next+7),
@@ -966,6 +1041,33 @@ impl Schedule {
                         pc = next + 2;
                     }
                     0x80..=0x8f
+                        if at(next).is_some_and(is_push)
+                            && push_len(code[next]) <= 2
+                            && matches!(at(after_push), Some(0x10 | 0x11 | 0x14))
+                            && at(after_push + 1).is_some_and(is_push)
+                            && at(after_push + 2 + push_len(code[after_push + 1]))
+                                == Some(0x57) =>
+                    {
+                        let width = push_len(code[next]);
+                        let cmp = after_push;
+                        let dest = cmp + 1;
+                        let size = push_len(code[dest]);
+                        for byte in [code[next], code[cmp], code[dest], 0x57] {
+                            b.account_op(byte, fork);
+                        }
+                        let kind = match code[cmp] {
+                            0x10 => K::DupImmLtJump,
+                            0x11 => K::DupImmGtJump,
+                            _ => K::DupImmEqJump,
+                        };
+                        b.static_jump(kind, immediate(code, dest + 1, size));
+                        b.items.last_mut().unwrap().raw =
+                            immediate(code, next + 1, width).as_limbs()[0] << 8
+                                | u64::from(op - 0x80);
+                        b.close();
+                        pc = dest + size + 2;
+                    }
+                    0x80..=0x8f
                         if matches!(at(next), Some(0x80..=0x8f))
                             && matches!(at(next + 1), Some(0x10 | 0x11 | 0x14))
                             && at(next + 2).is_some_and(is_push)
@@ -995,6 +1097,35 @@ impl Schedule {
                         let follow = at(next).filter(|f| basic(*f, fork).is_some());
                         pc = next + 1;
                         match (follow, small) {
+                            (Some(push), _)
+                                if is_push(push)
+                                    && at(next + 1 + push_len(push)).is_some_and(is_push) =>
+                            {
+                                let start = b.immediates.len();
+                                b.immediates.push(value);
+                                pc = next;
+                                while let Some(byte) = at(pc).filter(|byte| is_push(*byte)) {
+                                    let width = push_len(byte);
+                                    let end = pc + 1 + width;
+                                    if b.immediates.len() - start >= 16 {
+                                        break;
+                                    }
+                                    // Keep a trailing PUSH available for the next fused instruction.
+                                    if at(end).is_some_and(|f| {
+                                        push_fused(f).is_some()
+                                            || matches!(f, 0x56 | 0x57 | 0x80..=0x9f)
+                                    }) {
+                                        break;
+                                    }
+                                    b.account_op(byte, fork);
+                                    b.immediates.push(immediate(code, pc + 1, width));
+                                    pc = end;
+                                }
+                                let count = b.immediates.len() - start;
+                                let (_, operand) = b.emit(K::PushRun, start as u32);
+                                b.items[operand].raw = (start as u64) << 32 | count as u64;
+                            }
+
                             (Some(dup @ 0x80..=0x8f), _)
                                 if matches!(at(next + 1), Some(0x80..=0x8f))
                                     && matches!(at(next + 2), Some(8 | 9)) =>

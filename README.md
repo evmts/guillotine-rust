@@ -18,7 +18,7 @@ call  --->  Tier 0: raw bytecode  ------------------------------------------>  T
 
 **Tier 1** runs a schedule built in one pass: a contiguous stream of 8-byte words holding a handler, then an operand where one is needed. A block header charges the static gas of a straight-line region and proves its stack bounds once. Static jumps hold the displacement to their target header. The analyzer fuses `PUSH` with arithmetic, comparison, shift, memory and jump opcodes, compare-and-branch sequences, the 160-bit address mask, `SWAP1 POP`, and runs of `POP`. Instructions that observe gas sit between blocks and see exact gas.
 
-**Promotion** is adaptive. A third visit to the same jump destination can switch a running cold frame into Tier 1. For contracts larger than 512 bytes the compiler starts from proven destinations, decodes bounded regions and resolves jumps between them. An edge outside compiled code returns to Tier 0 for validation. Small contracts can use a single schedule. `Tiering::Eager` builds a full schedule on the second entry for warm execution.
+**Promotion** is adaptive. A third visit to the same jump destination can switch a running cold frame into Tier 1. As a large contract visits more distinct destinations, the compiler requires more reuse before compiling another region. For contracts larger than 512 bytes the compiler starts from proven destinations, decodes bounded regions and resolves jumps between them. Frames share a directory of compiled destinations for the same code and fork. An edge outside compiled code returns to Tier 0 for validation. Small contracts can use a single schedule. `Tiering::Eager` builds a full schedule on the second entry for warm execution.
 
 **Dispatch** is threaded in both builds. With `--features nightly-tco`, handlers use the `rust-preserve-none` calling convention and `become`, and carry the cursor, stack pointer, gas and the four limbs of the top stack word in registers. [Rust calling convention documentation](https://doc.rust-lang.org/nightly/unstable-book/language-features/rust-preserve-none-cc.html) On stable, handlers end in a sibling call that optimized builds compile to a jump, and keep the top word in its stack slot. A native stack guard unwinds and re-enters if a build does not make that jump, so stack use is bounded in every build.
 
@@ -36,7 +36,7 @@ Cloudflare verified all 66,652 cases on stable and nightly Rust with three execu
 
 The [benchmark report](BENCHMARKS.md) records the 214-workload fleet score, the separate 45-workload parity run and the Cloudflare job IDs. Each sample starts from the same account and storage state. Cold samples start with an empty code cache. Warm samples retain the cache.
 
-The wrapper restores the toolchains and dependencies inside the container. Release builds use native CPU tuning, fat LTO, and one codegen unit.
+The wrapper restores the toolchains and dependencies inside the container. Release builds use native CPU tuning, fat LTO, and one codegen unit. For a profile-guided nightly build, run `NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh ./scripts/pgo.sh`. The script trains on nine comparison workloads and builds both binaries with the resulting LLVM profile.
 
 ```sh
 USE_BUILD_CACHE=1 SAVE_BUILD_CACHE=1 ./scripts/cf_run.sh 'cargo test --release --locked'

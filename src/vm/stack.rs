@@ -87,6 +87,14 @@ impl Stack {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    /// Remove a whole call operand list with one height check. The returned
+    /// words remain readable until the stack is next mutated.
+    #[inline]
+    pub fn pop_slice(&mut self, count: usize) -> Result<&[U256], ()> {
+        self.len = self.len.checked_sub(count).ok_or(())?;
+        // SAFETY: these were the last initialized words of the active frame.
+        Ok(unsafe { std::slice::from_raw_parts(self.base().add(self.len), count) })
+    }
     #[inline(always)]
     pub fn pop(&mut self) -> Result<U256, ()> {
         if self.len == 0 {

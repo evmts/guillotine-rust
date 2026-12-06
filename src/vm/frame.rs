@@ -21,9 +21,7 @@ pub(super) struct Frame<'a> {
     /// Cache key of the code, absent for initcode.
     source: Option<Address>,
     schedule: Option<analysis::Plan>,
-    // Only regional frames allocate a directory. Cached targets were decoded
-    // from a proven instruction boundary and point into immutable cache plans.
-    links: Option<Box<HashMap<usize, (std::ptr::NonNull<analysis::Schedule>, u32)>>>,
+    directory: Option<analysis::DirectoryHandle>,
     // Borrowed from `schedule`, which the frame keeps alive.
     items: *const Word,
     jump_table: *const u32,
@@ -98,7 +96,7 @@ impl<'a> Frame<'a> {
             patience: invocation.patience,
             source: invocation.source,
             schedule: None,
-            links: None,
+            directory: None,
             items: std::ptr::null(),
             jump_table: std::ptr::null(),
             jump_len: 0,
@@ -119,25 +117,29 @@ impl<'a> Frame<'a> {
         (frame, invocation.completion)
     }
     fn attach(&mut self, schedule: analysis::Plan) {
-        if schedule.partial {
-            if let analysis::Plan::Cached(ptr) = &schedule {
-                let links = self.links.get_or_insert_with(Box::default);
-                for &pc in &schedule.destinations {
-                    let pc = pc as usize;
-                    links.insert(pc, (*ptr, schedule.jump_ip[pc - schedule.base]));
-                }
-            }
+        if let analysis::Plan::Cached(_, directory) = &schedule {
+            self.directory = *directory;
         }
         self.switch(schedule);
     }
+
+    fn known_region(&self, pc: usize) -> bool {
+        self.directory
+            .and_then(|d| analysis::RegionDirectory::lookup(d, pc))
+            .is_some()
+    }
+
     #[inline]
     fn relink(&mut self, pc: usize) -> bool {
-        if let Some(&(ptr, ip)) = self.links.as_deref().and_then(|links| links.get(&pc)) {
-            self.switch(analysis::Plan::Cached(ptr));
-            self.ip = ip;
-            return true;
-        }
-        false
+        let Some((plan, ip)) = self
+            .directory
+            .and_then(|d| analysis::RegionDirectory::lookup(d, pc))
+        else {
+            return false;
+        };
+        self.switch(plan);
+        self.ip = ip;
+        true
     }
     fn switch(&mut self, schedule: analysis::Plan) {
         self.items = schedule.items.as_ptr();
@@ -207,11 +209,16 @@ impl<'a> Frame<'a> {
             return Err(());
         }
         self.pc = pc;
-        Ok(self
-            .jumps
-            .as_deref_mut()
-            .unwrap()
-            .arrive(pc, &mut self.patience))
+        Ok(self.ready_for_tier(pc))
+    }
+    #[inline]
+    fn ready_for_tier(&mut self, pc: usize) -> bool {
+        self.known_region(pc)
+            || self
+                .jumps
+                .as_deref_mut()
+                .unwrap()
+                .arrive(pc, &mut self.patience)
     }
     fn write_access(&self) -> EvmResult<()> {
         if self.ctx.read_only { Err(()) } else { Ok(()) }
@@ -651,15 +658,21 @@ impl<'a> Frame<'a> {
         Ok(())
     }
     fn call<const MODE: u8>(&mut self, vm: &mut Vm, op: u8) -> EvmResult<Option<Exit>> {
-        let requested = self.pop()?;
-        let to = addr(self.pop()?);
         let with_value = matches!(op, 0xf1 | 0xf2);
-        let amount = if with_value { self.pop()? } else { U256::ZERO };
-        if op == 0xf1 && !amount.is_zero() {
-            self.write_access()?;
+        let args = self.stack.pop_slice(if with_value { 7 } else { 6 })?;
+        let ([out_len, out_offset, in_len, in_offset], call) =
+            args.split_first_chunk::<4>().unwrap();
+        let (amount, address, requested) = match *call {
+            [address, requested] => (U256::ZERO, address, requested),
+            [amount, address, requested] => (amount, address, requested),
+            _ => unreachable!("CALL operand count"),
+        };
+        let to = addr(address);
+        if op == 0xf1 && !amount.is_zero() && self.ctx.read_only {
+            return Err(());
         }
-        let from = self.mem_args()?;
-        let out = self.mem_args()?;
+        let from = memory_region(&mut self.memory, &mut self.gas, *in_offset, *in_len)?;
+        let out = memory_region(&mut self.memory, &mut self.gas, *out_offset, *out_len)?;
         let mut base = account_cost(vm, to, 40, 700, 700);
         let (delegate, dead) = vm.probe(to);
         if let Some(delegate) = delegate {
@@ -951,6 +964,7 @@ mod tier_tests {
                 source: None,
                 completion: Completion {
                     checkpoint: Checkpoint {
+                        parent_floor: 0,
                         undo: 0,
                         logs: 0,
                         refund: 0,

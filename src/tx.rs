@@ -400,7 +400,9 @@ pub fn apply_diagnostic(
     if cache.recorder().is_step_trace() {
         apply_mode::<1, _>(fork, state, env, tx, max_blobs, cache)
     } else {
-        apply_mode::<2, _>(fork, state, env, tx, max_blobs, cache)
+        cache.with_profile_entries(|cache| {
+            apply_mode::<2, _>(fork, state, env, tx, max_blobs, cache)
+        })
     }
 }
 

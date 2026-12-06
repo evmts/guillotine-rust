@@ -92,6 +92,7 @@ enum Undo {
 
 #[derive(Clone, Copy)]
 struct Checkpoint {
+    parent_floor: usize,
     undo: usize,
     logs: usize,
     refund: i64,
@@ -170,11 +171,14 @@ pub struct Vm<'a> {
     pub(crate) encoded_logs: Option<crate::trie::EncodedLogs>,
     pub cache: CodeCache,
     undo: Vec<Undo>,
+    undo_floor: usize,
     warm_accounts: access::AccessSet<Address, 8>,
     slots: slots::SlotTable,
-    /// The call a frame has just requested, with how to resume its caller.
+    /// Last nonempty code resolved by a child call.
     last_code: Option<(Address, Bytes)>,
+    /// The call a frame has just requested, with how to resume its caller.
     child: Option<(Invocation<'static>, Resume)>,
+    last_touched: Option<Address>,
     touched: HashSet<Address>,
     created: HashSet<Address>,
     destruct: HashSet<Address>,
@@ -201,10 +205,12 @@ impl<'a> Vm<'a> {
             encoded_logs: None,
             cache: CodeCache::default(),
             undo: Vec::new(),
+            undo_floor: 0,
             warm_accounts: Default::default(),
             slots: Default::default(),
             child: None,
             last_code: None,
+            last_touched: None,
             touched: HashSet::default(),
             created: HashSet::default(),
             destruct: HashSet::default(),
@@ -259,22 +265,36 @@ impl<'a> Vm<'a> {
     #[inline]
     fn set_storage(&mut self, at: usize, value: U256) {
         let slot = &mut self.slots.slots[at];
-        self.undo.push(Undo::Slot(at as u32, slot.value));
+        if slot.storage_undo <= self.undo_floor {
+            self.undo.push(Undo::Slot(at as u32, slot.value));
+            slot.storage_undo = self.undo.len();
+        }
         slot.value = value;
     }
     #[inline]
     fn transient(&mut self, address: Address, key: U256) -> U256 {
-        let at = self.slots.find(address, key);
-        self.slots.slots[at].transient
+        self.slots
+            .get(address, key)
+            .map_or(U256::ZERO, |at| self.slots.slots[at].transient)
     }
     #[inline]
     fn set_transient(&mut self, address: Address, key: U256, value: U256) {
         let at = self.slots.find(address, key);
         let slot = &mut self.slots.slots[at];
-        self.undo.push(Undo::Transient(at as u32, slot.transient));
+        if value == slot.transient {
+            return;
+        }
+        if slot.transient_undo <= self.undo_floor {
+            self.undo.push(Undo::Transient(at as u32, slot.transient));
+            slot.transient_undo = self.undo.len();
+        }
         slot.transient = value;
     }
     pub fn touch(&mut self, address: Address) {
+        if self.last_touched == Some(address) {
+            return;
+        }
+        self.last_touched = Some(address);
         if self.touched.insert(address) {
             self.undo.push(Undo::Touched(address));
         }
@@ -284,17 +304,20 @@ impl<'a> Vm<'a> {
     /// world state. Storage written through `call` or `create` is visible in
     /// `state` only after this.
     pub fn finish(&mut self) {
+        self.last_touched = None;
         self.last_code = None;
-        for slot in &self.slots.slots {
-            if slot.value == slot.original {
+        for group in self.slots.slots.chunk_by(|a, b| a.address == b.address) {
+            let mut dirty = group.iter().filter(|s| s.value != s.original).peekable();
+            if dirty.peek().is_none() {
                 continue;
             }
-            // Only an existing account can have executed code that wrote.
-            if let Some(account) = self.state.get_mut(&slot.address) {
-                if slot.value.is_zero() {
-                    account.storage.remove(&slot.key);
-                } else {
-                    account.storage.insert(slot.key, slot.value);
+            if let Some(account) = self.state.get_mut(&group[0].address) {
+                for slot in dirty {
+                    if slot.value.is_zero() {
+                        account.storage.remove(&slot.key);
+                    } else {
+                        account.storage.insert(slot.key, slot.value);
+                    }
                 }
             }
         }
@@ -334,8 +357,10 @@ impl<'a> Vm<'a> {
         std::mem::swap(&mut self.cache, cache);
     }
 
-    fn checkpoint(&self) -> Checkpoint {
+    fn checkpoint(&mut self) -> Checkpoint {
+        let parent_floor = std::mem::replace(&mut self.undo_floor, self.undo.len());
         Checkpoint {
+            parent_floor,
             undo: self.undo.len(),
             logs: self
                 .encoded_logs
@@ -345,6 +370,7 @@ impl<'a> Vm<'a> {
         }
     }
     fn revert(&mut self, c: Checkpoint, nested: bool) {
+        self.last_touched = None;
         self.last_code = None;
         let mut keep_ripemd_touch = false;
         if let Some(log) = &mut self.encoded_logs {
@@ -363,8 +389,16 @@ impl<'a> Vm<'a> {
                 }
                 Undo::Nonce(a, n) => self.state.get_mut(&a).unwrap().nonce = n,
                 Undo::Balance(a, b) => self.state.get_mut(&a).unwrap().balance = b,
-                Undo::Slot(at, v) => self.slots.slots[at as usize].value = v,
-                Undo::Transient(at, v) => self.slots.slots[at as usize].transient = v,
+                Undo::Slot(at, v) => {
+                    let slot = &mut self.slots.slots[at as usize];
+                    slot.value = v;
+                    slot.storage_undo = 0;
+                }
+                Undo::Transient(at, v) => {
+                    let slot = &mut self.slots.slots[at as usize];
+                    slot.transient = v;
+                    slot.transient_undo = 0;
+                }
                 Undo::WarmAddress(a) => {
                     self.warm_accounts.remove(&a);
                 }
@@ -598,6 +632,7 @@ impl<'a> Vm<'a> {
         if !result.success {
             self.revert(cp, ctx.depth != 0);
         }
+        self.undo_floor = cp.parent_floor;
         Start::Complete(result)
     }
     fn deploy<'b>(&mut self, ctx: Context, init: Buffer<'b>, gas: u64) -> Start<'b> {
@@ -665,6 +700,7 @@ impl<'a> Vm<'a> {
         if !res.success {
             self.revert(completion.checkpoint, completion.nested);
         }
+        self.undo_floor = completion.checkpoint.parent_floor;
         res
     }
     fn enter<'b>(

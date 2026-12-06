@@ -269,3 +269,95 @@ fn region_exits_validate_push_data_and_resume_at_full_code_pc() {
         }
     }
 }
+
+#[test]
+fn compiled_literals_respect_fork_memory_cost_and_return_status() {
+    // PUSH1 aa; PUSH1 32; MSTORE8; PUSH1 1; PUSH1 32; RETURN/REVERT
+    let mut code = [0x60, 0xaa, 0x60, 32, 0x53, 0x60, 1, 0x60, 32, 0xf3];
+    for end in [0xf3, 0xfd] {
+        code[9] = end;
+        for gas in [20, 21, 22] {
+            let out = both(&code, Fork::Osaka, gas);
+            assert_eq!(out.success, gas >= 21 && end == 0xf3);
+            assert_eq!(out.reverted, gas >= 21 && end == 0xfd);
+            if gas >= 21 {
+                assert_eq!(out.output, [0xaa]);
+            }
+        }
+    }
+    assert!(!both(&code, Fork::Frontier, 100).reverted);
+    assert!(!both(&[0x5f, 0x5f, 0xf3], Fork::London, 100).success);
+}
+
+#[test]
+fn immediate_branches_and_push_runs_preserve_stack_and_gas() {
+    for op in [0x10, 0x11, 0x14] {
+        for k in [0, 1, 2] {
+            // DUP2 compares the middle word to k. Both branches consume
+            // all three original words and differ in their output.
+            let code = [
+                0x60, 4, 0x60, 1, 0x60, 7, 0x81, 0x60, k, op, 0x60, 17, 0x57, 0x60, 1, 0x60, 2,
+                0x5b, 0x01, 0x01, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3,
+            ];
+            let taken = match op {
+                0x10 => k < 1,
+                0x11 => k > 1,
+                _ => k == 1,
+            };
+            let out = both(&code, Fork::Osaka, 200);
+            assert!(out.success);
+            assert_eq!(out.output[31], if taken { 12 } else { 10 });
+        }
+    }
+}
+
+#[test]
+fn storage_journal_coalesces_within_each_call_and_unwinds_nested_writes() {
+    let mut world = World::default();
+    let a = short_address(1111);
+    let key = U256::ONE;
+    let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+    let root = vm.checkpoint();
+    assert_eq!(vm.transient(a, key), U256::ZERO);
+    assert!(vm.slots.slots.is_empty());
+    let at = vm.storage_slot(a, key);
+    for n in 1..=20 {
+        vm.set_storage(at, U256::from(n));
+        vm.set_transient(a, key, U256::from(n));
+    }
+    assert_eq!(vm.undo.len(), 2);
+    for revert in [true, false] {
+        let cp = vm.checkpoint();
+        vm.set_storage(at, U256::from(21));
+        vm.set_transient(a, key, U256::from(21));
+        let res = if revert {
+            Outcome::fail(0)
+        } else {
+            Outcome::ok(0, Vec::new())
+        };
+        vm.complete(
+            Completion {
+                checkpoint: cp,
+                deploy: None,
+                nested: true,
+            },
+            res,
+        );
+        assert_eq!(
+            vm.transient(a, key),
+            U256::from(if revert { 20 } else { 21 })
+        );
+    }
+    vm.set_storage(at, U256::from(33));
+    vm.set_transient(a, key, U256::from(33));
+    vm.complete(
+        Completion {
+            checkpoint: root,
+            deploy: None,
+            nested: false,
+        },
+        Outcome::fail(0),
+    );
+    assert_eq!(vm.slots.slots[at].value, U256::ZERO);
+    assert_eq!(vm.transient(a, key), U256::ZERO);
+}
