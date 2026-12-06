@@ -1,6 +1,6 @@
 //! Frontier through Osaka execution state and EVM message frames.
 use crate::Fork;
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ mod analysis;
 mod frame;
 
 pub use analysis::CodeCache;
-pub type SlotStore = HashMap<U256, U256>;
+pub type SlotStore = alloy_primitives::map::HashMap<U256, U256>;
 pub type World = HashMap<Address, Account>;
 pub type Event = (Address, Vec<B256>, Vec<u8>);
 
@@ -17,7 +17,7 @@ pub type Event = (Address, Vec<B256>, Vec<u8>);
 pub struct Account {
     pub nonce: u64,
     pub balance: U256,
-    pub code: Vec<u8>,
+    pub code: Bytes,
     pub storage: SlotStore,
 }
 
@@ -103,7 +103,7 @@ struct Context {
 enum Buffer<'b> {
     Borrowed(&'b [u8]),
     Owned(Vec<u8>),
-    Shared(Arc<[u8]>),
+    Shared(Bytes),
 }
 impl std::ops::Deref for Buffer<'_> {
     type Target = [u8];
@@ -155,8 +155,8 @@ pub struct Vm<'a> {
     undo: Vec<Undo>,
     warm_accounts: access::AccessSet<Address, 8>,
     warm_slots: access::AccessSet<(Address, U256), 8>,
-    originals: HashMap<(Address, U256), U256>,
-    transient: HashMap<(Address, U256), U256>,
+    originals: alloy_primitives::map::HashMap<(Address, U256), U256>,
+    transient: alloy_primitives::map::HashMap<(Address, U256), U256>,
     touched: HashSet<Address>,
     created: HashSet<Address>,
     destruct: HashSet<Address>,
@@ -184,8 +184,8 @@ impl<'a> Vm<'a> {
             undo: Vec::new(),
             warm_accounts: Default::default(),
             warm_slots: Default::default(),
-            originals: HashMap::new(),
-            transient: HashMap::new(),
+            originals: Default::default(),
+            transient: Default::default(),
             touched: HashSet::new(),
             created: HashSet::new(),
             destruct: HashSet::new(),
@@ -281,11 +281,11 @@ impl<'a> Vm<'a> {
             self.touch(short_address(3));
         }
     }
-    fn ensure(&mut self, a: Address) {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.state.entry(a) {
+    fn ensure(&mut self, a: Address) -> &mut Account {
+        self.state.entry(a).or_insert_with(|| {
             self.undo.push(Undo::Account(a, None));
-            e.insert(Account::default());
-        }
+            Account::default()
+        })
     }
     fn balance(&self, a: Address) -> U256 {
         self.state.get(&a).map_or(U256::ZERO, |x| x.balance)
@@ -299,10 +299,8 @@ impl<'a> Vm<'a> {
             .is_none_or(|ac| self.fork >= Fork::Spurious && ac.empty())
     }
     fn set_balance(&mut self, a: Address, v: U256) {
-        self.ensure(a);
-        let ac = self.state.get_mut(&a).unwrap();
-        self.undo.push(Undo::Balance(a, ac.balance));
-        ac.balance = v;
+        let old = std::mem::replace(&mut self.ensure(a).balance, v);
+        self.undo.push(Undo::Balance(a, old));
     }
     fn transfer(&mut self, from: Address, to: Address, value: U256) {
         self.touch(to);
@@ -325,8 +323,7 @@ impl<'a> Vm<'a> {
             .unwrap_or_default()
     }
     fn store(&mut self, a: Address, k: U256, v: U256) {
-        self.ensure(a);
-        let slots = &mut self.state.get_mut(&a).unwrap().storage;
+        let slots = &mut self.ensure(a).storage;
         let old = if v.is_zero() {
             slots.remove(&k)
         } else {
@@ -412,7 +409,7 @@ impl<'a> Vm<'a> {
             }
         } else {
             let src = self.delegate(code_address).unwrap_or(code_address);
-            let raw = self.state.get(&src).map_or(&[][..], |x| x.code.as_slice());
+            let raw = self.state.get(&src).map(|x| &x.code).unwrap_or_default();
             if raw.is_empty() {
                 Outcome::ok(gas, Vec::new())
             } else {
@@ -487,7 +484,7 @@ impl<'a> Vm<'a> {
                 res = Outcome::fail(0);
             } else if let Some(left) = res.gas_remaining.checked_sub(res.output.len() as u64 * 200)
             {
-                self.state.get_mut(&a).unwrap().code = res.output.clone();
+                self.state.get_mut(&a).unwrap().code = res.output.clone().into();
                 res.gas_remaining = left;
             } else if self.fork >= Fork::Homestead {
                 res = Outcome::fail(0);
@@ -501,11 +498,7 @@ impl<'a> Vm<'a> {
         res
     }
     fn enter<'b>(&mut self, invocation: Invocation<'b>) -> (frame::Frame<'b>, Completion) {
-        let (stack, memory) = self
-            .cache
-            .frames
-            .pop()
-            .unwrap_or_else(|| (Vec::with_capacity(1024), Vec::new()));
+        let (stack, memory) = self.cache.frames.pop().unwrap_or_default();
         (
             frame::Frame::new(
                 invocation.ctx,
@@ -555,7 +548,11 @@ impl<'a> Vm<'a> {
         }
     }
 }
-fn restore<K: std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>, k: K, v: Option<V>) {
+fn restore<K: std::hash::Hash + Eq, V, S: std::hash::BuildHasher>(
+    m: &mut HashMap<K, V, S>,
+    k: K,
+    v: Option<V>,
+) {
     if let Some(v) = v {
         m.insert(k, v);
     } else {

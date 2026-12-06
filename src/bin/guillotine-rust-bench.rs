@@ -90,7 +90,7 @@ impl Workload {
             let mut state = Account {
                 balance: uint(&a.balance)?,
                 nonce: a.nonce,
-                code: bytes(&a.code)?,
+                code: bytes(&a.code)?.into(),
                 ..Account::default()
             };
             for [k, v] in &a.storage {
@@ -181,7 +181,7 @@ impl Options {
     }
 }
 
-fn run() -> Result<()> {
+fn main() -> Result<()> {
     let opts = Options::parse()?;
     let workload: Workload = serde_json::from_slice(&fs::read(&opts.workload)?)?;
     let (fork, env, initial, tx) = workload.setup()?;
@@ -246,12 +246,4 @@ fn run() -> Result<()> {
         })
     );
     Ok(())
-}
-fn main() -> Result<()> {
-    std::thread::Builder::new()
-        .name("benchmark".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(run)?
-        .join()
-        .map_err(|_| "benchmark thread panicked")?
 }

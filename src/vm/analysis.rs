@@ -9,7 +9,7 @@ pub struct CodeCache {
     pub(super) frames: Vec<(Vec<U256>, Vec<u8>)>,
 }
 struct Entry {
-    raw: Arc<[u8]>,
+    raw: Bytes,
     fork: Fork,
     schedule: Option<Arc<Schedule>>,
 }
@@ -18,18 +18,21 @@ impl CodeCache {
     pub(super) fn enter(
         &mut self,
         at: Address,
-        raw: &[u8],
+        raw: &Bytes,
         fork: Fork,
-    ) -> (Arc<[u8]>, Option<Arc<Schedule>>) {
+    ) -> (Bytes, Option<Arc<Schedule>>) {
         if let Some(e) = self.entries.get_mut(&at) {
-            if e.fork == fork && e.raw.as_ref() == raw {
+            if e.fork == fork
+                && raw.len() == e.raw.len()
+                && (raw.as_ptr() == e.raw.as_ptr() || raw == &e.raw)
+            {
                 let s = e
                     .schedule
                     .get_or_insert_with(|| Arc::new(Schedule::new(raw, fork)));
                 return (e.raw.clone(), Some(s.clone()));
             }
         }
-        let raw = Arc::<[u8]>::from(raw);
+
         self.entries.insert(
             at,
             Entry {
@@ -38,7 +41,7 @@ impl CodeCache {
                 schedule: None,
             },
         );
-        (raw, None)
+        (raw.clone(), None)
     }
 }
 
@@ -79,6 +82,17 @@ pub(super) fn push_len(op: u8) -> usize {
     }
 }
 pub(super) fn immediate(code: &[u8], pc: usize, len: usize) -> U256 {
+    // Most PUSH instructions carry a byte, a jump target or a selector.
+    // Decode those widths directly from the instruction stream.
+    let tail = &code[pc..];
+    match (len, tail) {
+        (0, _) => return U256::ZERO,
+        (1, [a, ..]) => return U256::from(*a),
+        (2, [a, b, ..]) => return U256::from(u16::from_be_bytes([*a, *b])),
+        (3, [a, b, c, ..]) => return U256::from(u32::from_be_bytes([0, *a, *b, *c])),
+        (4, [a, b, c, d, ..]) => return U256::from(u32::from_be_bytes([*a, *b, *c, *d])),
+        _ => (),
+    }
     let n = len.min(code.len() - pc);
     U256::from_be_slice(&code[pc..pc + n]) << (8 * (len - n))
 }
@@ -110,6 +124,8 @@ pub(super) struct Header {
 pub(super) union DispatchItem {
     pub operation: Operation,
     pub header: Header,
+    #[cfg(feature = "nightly-tco")]
+    pub handler: super::frame::threaded::HotHandler,
 }
 const _: () = assert!(std::mem::size_of::<DispatchItem>() == 8);
 
@@ -219,7 +235,8 @@ impl Schedule {
                     }
                 }
                 let index = s.items.len() - 1;
-                // Only operation words can follow this block's header.
+                // The most recent word is always an operand, or the header
+                // when the block is still empty.
                 let prev = (index > start).then(|| unsafe { &mut s.items[index].operation });
                 match prev {
                     Some(i) if i.op == 0x50 && op == 0x50 && i.count < 255 => i.count += 1,
@@ -257,15 +274,23 @@ impl Schedule {
                         i.tail = op;
                         relocations.push(index);
                     }
-                    _ => s.items.push(DispatchItem {
-                        operation: Operation {
-                            arg,
-                            op,
-                            pair: 0,
-                            tail: 0,
-                            count,
-                        },
-                    }),
+                    _ => {
+                        // Reserve the handler word before its operand. Fusion
+                        // can still change the handler until this block closes.
+                        #[cfg(feature = "nightly-tco")]
+                        s.items.push(DispatchItem {
+                            handler: super::frame::threaded::hot_end,
+                        });
+                        s.items.push(DispatchItem {
+                            operation: Operation {
+                                arg,
+                                op,
+                                pair: 0,
+                                tail: 0,
+                                count,
+                            },
+                        });
+                    }
                 }
                 pc += 1 + n;
                 if matches!(op, 0x56 | 0x57) {
@@ -279,6 +304,19 @@ impl Schedule {
                     growth: hi.min(1025) as u16,
                 },
             };
+            #[cfg(feature = "nightly-tco")]
+            {
+                for pair in s.items[start + 1..].chunks_exact_mut(2) {
+                    // Emission always appends a handler word and an operand.
+                    let operation = unsafe { pair[1].operation };
+                    pair[0] = DispatchItem {
+                        handler: super::frame::threaded::hot_handler(operation),
+                    };
+                }
+                s.items.push(DispatchItem {
+                    handler: super::frame::threaded::hot_end,
+                });
+            }
             s.block_at[first] = s.blocks.len() as u32;
             s.blocks.push(Block {
                 start: start as u32,

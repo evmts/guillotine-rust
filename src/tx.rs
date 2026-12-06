@@ -336,11 +336,14 @@ fn authorize(vm: &mut Vm<'_>, chain_id: U256, auth: &Authorization) {
         return;
     }
     let account = vm.state.entry(authority).or_default();
-    account.code.clear();
-    if auth.address != Address::ZERO {
-        account.code.extend_from_slice(&[0xef, 1, 0]);
-        account.code.extend_from_slice(auth.address.as_slice());
-    }
+    account.code = if auth.address == Address::ZERO {
+        Default::default()
+    } else {
+        let mut designator = Vec::with_capacity(23);
+        designator.extend_from_slice(&[0xef, 1, 0]);
+        designator.extend_from_slice(auth.address.as_slice());
+        designator.into()
+    };
     account.nonce += 1;
 }
 
@@ -571,7 +574,7 @@ mod tests {
             (
                 target,
                 Account {
-                    code: vec![0xfe],
+                    code: vec![0xfe].into(),
                     ..Default::default()
                 },
             ),

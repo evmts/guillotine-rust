@@ -9,7 +9,7 @@ description = "Guillotine Ethereum Virtual Machine interpreter in Rust"
 nightly-tco = []
 
 [dependencies]
-alloy-primitives = {version = "1", features = ["serde"]}
+alloy-primitives = {version = "1", features = ["serde", "asm-keccak"]}
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa"] }
 num-bigint = "0.4"

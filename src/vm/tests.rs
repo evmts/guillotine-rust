@@ -6,7 +6,7 @@ fn execute(code: &[u8], fork: Fork, gas: u64, cache: &mut CodeCache) -> Outcome 
     world.insert(
         to,
         Account {
-            code: code.to_vec(),
+            code: code.to_vec().into(),
             ..Account::default()
         },
     );
@@ -86,8 +86,8 @@ fn revert_restores_storage_balance_logs_and_refund() {
     world.insert(
         to,
         Account {
-            code: vec![0x5f, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd],
-            storage: HashMap::from([(U256::ZERO, U256::ONE)]),
+            code: vec![0x5f, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd].into(),
+            storage: [(U256::ZERO, U256::ONE)].into_iter().collect(),
             ..Default::default()
         },
     );
@@ -109,7 +109,7 @@ fn initcode_collision_and_code_deposit() {
     let init = [0x60, 42, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3];
     let out = vm.create(from, to, U256::ZERO, &init, 220);
     assert_eq!(out.output, [42]);
-    assert_eq!(vm.state[&to].code, [42]);
+    assert_eq!(vm.state[&to].code.as_ref(), &[42]);
     assert_eq!(out.gas_remaining, 4);
     assert_eq!(
         vm.create(from, to, U256::ZERO, &init, 220),
@@ -130,7 +130,7 @@ fn call_depth_limit_is_independent_of_native_stack() {
     world.insert(
         to,
         Account {
-            code: program.to_vec(),
+            code: program.to_vec().into(),
             ..Default::default()
         },
     );
@@ -149,8 +149,8 @@ fn net_sstore_refunds_restore_original_and_stipend_cannot_write() {
     world.insert(
         to,
         Account {
-            code: program.to_vec(),
-            storage: HashMap::from([(U256::ZERO, U256::from(42))]),
+            code: program.to_vec().into(),
+            storage: [(U256::ZERO, U256::from(42))].into_iter().collect(),
             ..Default::default()
         },
     );
@@ -161,7 +161,47 @@ fn net_sstore_refunds_restore_original_and_stipend_cannot_write() {
         54789
     );
     assert_eq!(vm.refund, 2800);
-    vm.state.get_mut(&to).unwrap().code = vec![0x5f, 0x5f, 0x55];
+    vm.state.get_mut(&to).unwrap().code = vec![0x5f, 0x5f, 0x55].into();
     assert!(!vm.call(Address::ZERO, to, U256::ZERO, &[], 2304).success);
     assert_eq!(vm.state[&to].storage[&U256::ZERO], U256::from(42));
+}
+
+#[test]
+fn cache_replaces_same_length_code_at_same_address() {
+    let address = short_address(1111);
+    let install = |byte| Bytes::from(vec![0x60, byte, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3]);
+    let mut world = World::from([(
+        address,
+        Account {
+            code: install(1),
+            ..Default::default()
+        },
+    )]);
+    let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+    for value in [1, 2] {
+        vm.state.get_mut(&address).unwrap().code = install(value);
+        for _ in 0..2 {
+            assert_eq!(
+                vm.call(Address::ZERO, address, U256::ZERO, &[], 25).output,
+                [value]
+            );
+        }
+    }
+}
+
+#[test]
+fn long_verified_block_finishes_on_a_small_native_stack() {
+    // The block keeps its EVM height below two while performing 32,768
+    // dispatches. A recursive implementation would exhaust the caller stack.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let code = [0x5f, 0x50].repeat(16384);
+            let out = both(&code, Fork::Shanghai, 65536);
+            assert!(out.success);
+            assert_eq!(out.gas_remaining, 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

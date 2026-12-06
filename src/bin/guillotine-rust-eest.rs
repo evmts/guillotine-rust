@@ -4,7 +4,7 @@ use guillotine_rust::{
     Fork,
     trie::{logs_hash, state_root},
     tx::{self, Transaction},
-    vm::{Account, Env, World},
+    vm::{Account, CodeCache, Env, World},
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -117,7 +117,7 @@ fn decode_world(accounts: &BTreeMap<String, FixtureAccount>) -> Result<World, St
                 Account {
                     nonce: narrow(&account.nonce)?,
                     balance: uint(&account.balance)?,
-                    code: hex_data(&account.code)?,
+                    code: hex_data(&account.code)?.into(),
                     storage,
                 },
             ))
@@ -206,19 +206,63 @@ impl Case<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Observed {
+    Accepted {
+        success: bool,
+        gas_used: u64,
+        output: Vec<u8>,
+    },
+    Rejected(&'static str),
+}
+
+fn verify_replay(
+    first: Result<Observed, String>,
+    replay: Result<Observed, String>,
+) -> Result<(), String> {
+    match (first, replay) {
+        (Ok(first), Ok(replay)) if first == replay => Ok(()),
+        (Ok(_), Ok(_)) => Err("replay pass differs from first pass in execution status, gas, return data, or exception".into()),
+        (Err(first), Err(replay)) => Err(format!("first pass: {first}; replay pass: {replay}")),
+        (Err(first), Ok(_)) => Err(format!("first pass: {first}")),
+        (Ok(_), Err(replay)) => Err(format!("replay pass: {replay}")),
+    }
+}
+
 fn execute(
     fork: Fork,
     env: &Env,
     max_blobs: u64,
     initial: &World,
     post: &Post<'_>,
+    verify_tiers: bool,
 ) -> Result<(), String> {
-    let mut world = initial.clone();
     let bytes = hex_data(post.txbytes)?;
-    let result = Transaction::decode(&bytes, fork, env.chain_id)
-        .and_then(|transaction| tx::apply(fork, &mut world, env, &transaction, max_blobs));
+    let transaction = Transaction::decode(&bytes, fork, env.chain_id);
+    let mut cache = CodeCache::default();
+    let mut pass = || {
+        let mut world = initial.clone();
+        let result = transaction
+            .as_ref()
+            .map_err(|e| *e)
+            .and_then(|tx| tx::apply_cached(fork, &mut world, env, tx, max_blobs, &mut cache));
+        check_post(&world, post, result)
+    };
+    let first = pass();
+    if verify_tiers {
+        verify_replay(first, pass())
+    } else {
+        first.map(|_| ())
+    }
+}
+
+fn check_post(
+    world: &World,
+    post: &Post<'_>,
+    result: Result<tx::Receipt, tx::InvalidTx>,
+) -> Result<Observed, String> {
     let mut errors = Vec::new();
-    let logs = match (post.exception.as_deref(), result) {
+    let (observed, logs) = match (post.exception.as_deref(), result) {
         (None, Ok(receipt)) => {
             if let Some(expected) = &post.receipt {
                 if let Some(status) = expected.status {
@@ -233,7 +277,14 @@ fn execute(
                     }
                 }
             }
-            receipt.logs
+            (
+                Observed::Accepted {
+                    success: receipt.success,
+                    gas_used: receipt.gas_used,
+                    output: receipt.output,
+                },
+                receipt.logs,
+            )
         }
         (None, Err(error)) => return Err(format!("unexpected {}", error.name())),
         (Some(expected), Ok(_)) => {
@@ -243,14 +294,14 @@ fn execute(
             if !expected.split('|').any(|name| name.trim() == error.name()) {
                 return Err(format!("expected {expected}, got {}", error.name()));
             }
-            Vec::new()
+            (Observed::Rejected(error.name()), Vec::new())
         }
     };
-    let actual_root = state_root(&world);
+    let actual_root = state_root(world);
     if actual_root != hash(post.hash)? {
         let detail = post
             .state
-            .map(|s| diagnose(&world, s))
+            .map(|s| diagnose(world, s))
             .transpose()?
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
@@ -264,7 +315,7 @@ fn execute(
         errors.push(format!("expected logs {}, got {actual_logs}", post.logs));
     }
     if errors.is_empty() {
-        Ok(())
+        Ok(observed)
     } else {
         Err(errors.join("; "))
     }
@@ -287,7 +338,7 @@ impl Counts {
     }
 }
 
-fn run_file(path: &Path, filter: &str) -> Result<Counts, String> {
+fn run_file(path: &Path, filter: &str, verify_tiers: bool) -> Result<Counts, String> {
     let display = path.to_string_lossy();
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let cases: BTreeMap<String, Case<'_>> =
@@ -315,7 +366,9 @@ fn run_file(path: &Path, filter: &str) -> Result<Counts, String> {
             });
             for (index, post) in posts.iter().enumerate() {
                 let result = match (world.get_or_init(|| decode_world(&case.pre)), &setup) {
-                    (Ok(world), Ok((fork, env, max))) => execute(*fork, env, *max, world, post),
+                    (Ok(world), Ok((fork, env, max))) => {
+                        execute(*fork, env, *max, world, post, verify_tiers)
+                    }
                     (Err(e), _) | (_, Err(e)) => Err(e.clone()),
                 };
                 match result {
@@ -379,8 +432,13 @@ fn run() -> Result<Counts, String> {
     let mut args = env::args().skip(1);
     let mut dir = None;
     let mut filter = String::new();
+    let mut verify_tiers = false;
     let mut threads = std::thread::available_parallelism().map_or(1, usize::from);
     while let Some(flag) = args.next() {
+        if flag == "--verify-tiers" {
+            verify_tiers = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -398,19 +456,18 @@ fn run() -> Result<Counts, String> {
         }
     }
     let dir =
-        dir.ok_or("usage: guillotine-rust-eest --dir PATH [--filter SUBSTRING] [--threads N]")?;
+        dir.ok_or("usage: guillotine-rust-eest --dir PATH [--filter SUBSTRING] [--threads N] [--verify-tiers]")?;
     let mut paths = Vec::new();
     find_files(&dir, &mut paths)?;
     paths.sort();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .stack_size(32 * 1024 * 1024)
         .build()
         .map_err(|e| e.to_string())?;
     Ok(pool.install(|| {
         paths
             .par_iter()
-            .map(|path| match run_file(path, &filter) {
+            .map(|path| match run_file(path, &filter, verify_tiers) {
                 Ok(counts) => counts,
                 Err(error) => {
                     eprintln!("FAIL {} fixture error: {error}", path.display());
@@ -430,6 +487,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_checks_return_bytes_even_if_both_state_roots_match() {
+        let outcome = |byte| {
+            Ok(Observed::Accepted {
+                success: true,
+                gas_used: 21_000,
+                output: vec![byte],
+            })
+        };
+        verify_replay(outcome(1), outcome(1)).unwrap();
+        assert!(
+            verify_replay(outcome(1), outcome(2))
+                .unwrap_err()
+                .contains("replay pass")
+        );
+        assert!(
+            verify_replay(outcome(1), Err("wrong state root".into()))
+                .unwrap_err()
+                .contains("replay pass: wrong state root")
+        );
+    }
+
+    #[test]
     fn rejected_transaction_checks_exception_and_both_commitments() {
         // A signed-transaction envelope of an unassigned type is rejected at admission.
         let mut post = Post {
@@ -443,8 +522,16 @@ mod tests {
             logs: "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
             receipt: None,
         };
-        let check =
-            |post: &Post<'_>| execute(Fork::Frontier, &Env::default(), 0, &World::default(), post);
+        let check = |post: &Post<'_>| {
+            execute(
+                Fork::Frontier,
+                &Env::default(),
+                0,
+                &World::default(),
+                post,
+                true,
+            )
+        };
         check(&post).unwrap();
         post.exception = Some("TransactionException.INVALID_CHAINID".into());
         assert!(
