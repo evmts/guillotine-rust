@@ -6,6 +6,27 @@ use std::mem::MaybeUninit;
 
 pub(super) const LIMIT: usize = 1024;
 
+/// Read a stack word as four separate 64-bit loads.
+///
+/// Arithmetic stores its result one limb at a time. A 32-byte vector load of
+/// such a word cannot be forwarded from the store buffer and stalls for a
+/// dozen cycles. Volatile reads stop the compiler from merging the four
+/// loads into one, so every load forwards from the store that wrote it.
+///
+/// SAFETY: `slot` must be valid for reads of an initialized word.
+#[inline(always)]
+pub(super) unsafe fn load(slot: *const U256) -> U256 {
+    unsafe {
+        let limb = slot.cast::<u64>();
+        U256::from_limbs([
+            limb.read_volatile(),
+            limb.add(1).read_volatile(),
+            limb.add(2).read_volatile(),
+            limb.add(3).read_volatile(),
+        ])
+    }
+}
+
 pub(super) struct Stack {
     slots: Box<[MaybeUninit<U256>]>,
     len: usize,
@@ -46,7 +67,7 @@ impl Stack {
         }
         self.len -= 1;
         // SAFETY: slots below the previous length are initialized.
-        Ok(unsafe { self.base().add(self.len).read() })
+        Ok(unsafe { load(self.base().add(self.len)) })
     }
     #[inline(always)]
     pub fn push(&mut self, value: U256) -> Result<(), ()> {
@@ -65,7 +86,7 @@ impl Stack {
             return Err(());
         }
         // SAFETY: the source index is below len.
-        let value = unsafe { self.base().add(self.len - n).read() };
+        let value = unsafe { load(self.base().add(self.len - n)) };
         self.push(value)
     }
     /// SWAPn for n in 1..=16.
@@ -77,7 +98,9 @@ impl Stack {
         // SAFETY: both indices are below len and distinct.
         unsafe {
             let top = self.base().add(self.len - 1);
-            std::ptr::swap(top, top.sub(n));
+            let (upper, lower) = (load(top), load(top.sub(n)));
+            top.write(lower);
+            top.sub(n).write(upper);
         }
         Ok(())
     }

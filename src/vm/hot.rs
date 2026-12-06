@@ -12,6 +12,7 @@
 //! elimination, keeps the top word in its home slot between operations, and
 //! bounds native stack use at block headers in case the calls are real.
 use super::analysis::{K, Word};
+use super::stack::load;
 use super::*;
 use crate::word::{eq, is_zero, lt};
 
@@ -28,6 +29,8 @@ const DONE: u32 = 2;
 /// The frame is in sync at a block header. Dispatch again from there.
 #[cfg_attr(feature = "nightly-tco", allow(dead_code))]
 const YIELD: u32 = 3;
+/// Tier 0 has jumped often enough. The frame is in sync at a JUMPDEST.
+const PROMOTE: u32 = 4;
 
 /// Native stack a stable dispatch may consume before it unwinds to `run`.
 /// Sibling calls normally consume none. A build that does not turn them into
@@ -47,7 +50,9 @@ impl M {
     #[inline(always)]
     unsafe fn advance(&mut self, kind: K) -> u32 {
         unsafe {
-            self.ip = self.ip.add(1 + kind.has_operand() as usize);
+            // Tier 0 passes a bytecode cursor through here and discards the
+            // result, so the addition must not assume it stays in bounds.
+            self.ip = self.ip.wrapping_add(1 + kind.has_operand() as usize);
         }
         CONT
     }
@@ -64,7 +69,7 @@ impl M {
     unsafe fn drop_words(&mut self, count: usize) {
         unsafe {
             self.sp = self.sp.sub(count);
-            self.t = self.sp.read();
+            self.t = load(self.sp);
         }
     }
     #[inline(always)]
@@ -183,7 +188,7 @@ unsafe fn step(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
             Ok(None) => {
                 m.gas = f.gas;
                 m.sp = f.stack.base().add(f.stack.len()).sub(1);
-                m.t = m.sp.read();
+                m.t = load(m.sp);
                 CONT
             }
         }
@@ -202,7 +207,7 @@ unsafe fn jump(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
 unsafe fn jumpi(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
         let target = m.t;
-        let condition = m.sp.sub(1).read();
+        let condition = load(m.sp.sub(1));
         m.drop_words(2);
         if is_zero(condition) {
             return m.advance(K::JumpI);
@@ -242,7 +247,7 @@ unsafe fn iszero_jumpi(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
 #[inline(always)]
 unsafe fn compare_jumpi<const OP: u8>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
-        let (a, b) = (m.t, m.sp.sub(1).read());
+        let (a, b) = (m.t, load(m.sp.sub(1)));
         m.drop_words(2);
         let taken = match OP {
             0x10 => lt(a, b),
@@ -300,7 +305,7 @@ unsafe fn nip(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
 #[inline(always)]
 unsafe fn dup<const N: usize>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
-        let value = if N == 1 { m.t } else { m.sp.sub(N - 1).read() };
+        let value = if N == 1 { m.t } else { load(m.sp.sub(N - 1)) };
         m.push(value);
         m.advance(K::Dup1)
     }
@@ -309,7 +314,7 @@ unsafe fn dup<const N: usize>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u
 unsafe fn swap<const N: usize>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
         let slot = m.sp.sub(N);
-        let value = slot.read();
+        let value = load(slot);
         slot.write(m.t);
         m.t = value;
         m.advance(K::Swap1)
@@ -320,15 +325,15 @@ unsafe fn swap<const N: usize>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> 
 unsafe fn binary_op<const OP: u8>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
         m.sp = m.sp.sub(1);
-        m.t = binary(OP, m.t, m.sp.read());
+        m.t = binary(OP, m.t, load(m.sp));
         m.advance(K::Add)
     }
 }
 #[inline(always)]
 unsafe fn ternary_op<const OP: u8>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
-        let b = m.sp.sub(1).read();
-        let modulus = m.sp.sub(2).read();
+        let b = load(m.sp.sub(1));
+        let modulus = load(m.sp.sub(2));
         m.sp = m.sp.sub(2);
         m.t = ternary(OP, m.t, b, modulus);
         m.advance(K::AddMod)
@@ -374,7 +379,7 @@ unsafe fn mstore(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
         let Some(p) = region(m, f, offset, 32) else {
             return FAIL;
         };
-        store_be(p, m.sp.sub(1).read());
+        store_be(p, load(m.sp.sub(1)));
         m.drop_words(2);
         m.advance(K::Mstore)
     }
@@ -386,7 +391,7 @@ unsafe fn mstore8(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
         let Some(p) = region(m, f, offset, 1) else {
             return FAIL;
         };
-        p.write(m.sp.sub(1).read().as_limbs()[0] as u8);
+        p.write(load(m.sp.sub(1)).as_limbs()[0] as u8);
         m.drop_words(2);
         m.advance(K::Mstore8)
     }
@@ -484,7 +489,7 @@ unsafe fn sstore_op(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
         if m.height(f) < 2 {
             return FAIL;
         }
-        let (key, value) = (m.t, m.sp.sub(1).read());
+        let (key, value) = (m.t, load(m.sp.sub(1)));
         m.drop_words(2);
         match sstore(vm, &f.ctx, key, value, m.gas) {
             Ok(gas) => m.gas = gas,
@@ -504,7 +509,7 @@ unsafe fn tstore(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
         return FAIL;
     }
     unsafe {
-        vm.set_transient(f.ctx.address, m.t, m.sp.sub(1).read());
+        vm.set_transient(f.ctx.address, m.t, load(m.sp.sub(1)));
         m.drop_words(2);
         m.advance(K::Tstore)
     }
@@ -512,8 +517,9 @@ unsafe fn tstore(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
 
 /// The operation table, handed to whichever dispatcher this build uses.
 macro_rules! operations {
-    ($dispatcher:ident) => {
+    ($dispatcher:ident, $($context:tt)*) => {
         $dispatcher! {
+            $($context)*;
             Hdr => hdr,
             Step => step,
             Jump => jump,
@@ -616,14 +622,437 @@ macro_rules! operations {
     };
 }
 
+/// A Tier 0 handler body: check the stack and charge static gas for one
+/// opcode, run the shared operation, and step the bytecode cursor.
+macro_rules! cold {
+    ($opcode:literal, $body:expr) => {
+        (|m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>| -> u32 {
+            const SHAPE: (i32, i32, u64) = match super::super::analysis::shape($opcode) {
+                Some(shape) => shape,
+                None => panic!("opcode has no fixed shape"),
+            };
+            const NEED: usize = SHAPE.0 as usize;
+            const GROW: usize = if SHAPE.1 > SHAPE.0 { (SHAPE.1 - SHAPE.0) as usize } else { 0 };
+            // SAFETY: the checks below establish what the operation assumes.
+            unsafe {
+                let height = m.height(f);
+                if height < NEED || height + GROW > 1024 || m.gas < SHAPE.2 {
+                    return FAIL;
+                }
+                m.gas -= SHAPE.2;
+                let pc = m.ip;
+                let code = $body(m, f, vm);
+                if code != CONT {
+                    return code;
+                }
+                m.ip = pc.wrapping_byte_add(1);
+                CONT
+            }
+        })
+    };
+}
+
+/// Tier 0 handlers by name. `cold_table` maps opcodes to them per fork.
+macro_rules! cold_operations {
+    ($dispatcher:ident, $($context:tt)*) => {
+        $dispatcher! {
+            $($context)*;
+            General => cold_general,
+            Yield => cold_yield,
+            Jump => cold_jump,
+            JumpI => cold_jumpi,
+            Pc => cold_pc,
+            Jumpdest => cold!(0x5b, nop),
+            Sstore => cold_sstore,
+            Push0 => cold_push::<0>,
+            Push1 => cold_push::<1>,
+            Push2 => cold_push::<2>,
+            Push3 => cold_push::<3>,
+            Push4 => cold_push::<4>,
+            Push5 => cold_push::<5>,
+            Push6 => cold_push::<6>,
+            Push7 => cold_push::<7>,
+            Push8 => cold_push::<8>,
+            Push9 => cold_push::<9>,
+            Push10 => cold_push::<10>,
+            Push11 => cold_push::<11>,
+            Push12 => cold_push::<12>,
+            Push13 => cold_push::<13>,
+            Push14 => cold_push::<14>,
+            Push15 => cold_push::<15>,
+            Push16 => cold_push::<16>,
+            Push17 => cold_push::<17>,
+            Push18 => cold_push::<18>,
+            Push19 => cold_push::<19>,
+            Push20 => cold_push::<20>,
+            Push21 => cold_push::<21>,
+            Push22 => cold_push::<22>,
+            Push23 => cold_push::<23>,
+            Push24 => cold_push::<24>,
+            Push25 => cold_push::<25>,
+            Push26 => cold_push::<26>,
+            Push27 => cold_push::<27>,
+            Push28 => cold_push::<28>,
+            Push29 => cold_push::<29>,
+            Push30 => cold_push::<30>,
+            Push31 => cold_push::<31>,
+            Push32 => cold_push::<32>,
+            Dup1 => cold!(0x80, dup::<1>),
+            Dup2 => cold!(0x81, dup::<2>),
+            Dup3 => cold!(0x82, dup::<3>),
+            Dup4 => cold!(0x83, dup::<4>),
+            Dup5 => cold!(0x84, dup::<5>),
+            Dup6 => cold!(0x85, dup::<6>),
+            Dup7 => cold!(0x86, dup::<7>),
+            Dup8 => cold!(0x87, dup::<8>),
+            Dup9 => cold!(0x88, dup::<9>),
+            Dup10 => cold!(0x89, dup::<10>),
+            Dup11 => cold!(0x8a, dup::<11>),
+            Dup12 => cold!(0x8b, dup::<12>),
+            Dup13 => cold!(0x8c, dup::<13>),
+            Dup14 => cold!(0x8d, dup::<14>),
+            Dup15 => cold!(0x8e, dup::<15>),
+            Dup16 => cold!(0x8f, dup::<16>),
+            Swap1 => cold!(0x90, swap::<1>),
+            Swap2 => cold!(0x91, swap::<2>),
+            Swap3 => cold!(0x92, swap::<3>),
+            Swap4 => cold!(0x93, swap::<4>),
+            Swap5 => cold!(0x94, swap::<5>),
+            Swap6 => cold!(0x95, swap::<6>),
+            Swap7 => cold!(0x96, swap::<7>),
+            Swap8 => cold!(0x97, swap::<8>),
+            Swap9 => cold!(0x98, swap::<9>),
+            Swap10 => cold!(0x99, swap::<10>),
+            Swap11 => cold!(0x9a, swap::<11>),
+            Swap12 => cold!(0x9b, swap::<12>),
+            Swap13 => cold!(0x9c, swap::<13>),
+            Swap14 => cold!(0x9d, swap::<14>),
+            Swap15 => cold!(0x9e, swap::<15>),
+            Swap16 => cold!(0x9f, swap::<16>),
+            Add => cold!(0x01, binary_op::<0x01>),
+            Mul => cold!(0x02, binary_op::<0x02>),
+            Sub => cold!(0x03, binary_op::<0x03>),
+            Div => cold!(0x04, binary_op::<0x04>),
+            Sdiv => cold!(0x05, binary_op::<0x05>),
+            Mod => cold!(0x06, binary_op::<0x06>),
+            Smod => cold!(0x07, binary_op::<0x07>),
+            AddMod => cold!(0x08, ternary_op::<0x08>),
+            MulMod => cold!(0x09, ternary_op::<0x09>),
+            SignExtend => cold!(0x0b, binary_op::<0x0b>),
+            Lt => cold!(0x10, binary_op::<0x10>),
+            Gt => cold!(0x11, binary_op::<0x11>),
+            Slt => cold!(0x12, binary_op::<0x12>),
+            Sgt => cold!(0x13, binary_op::<0x13>),
+            Eq => cold!(0x14, binary_op::<0x14>),
+            IsZero => cold!(0x15, unary_op::<0x15>),
+            And => cold!(0x16, binary_op::<0x16>),
+            Or => cold!(0x17, binary_op::<0x17>),
+            Xor => cold!(0x18, binary_op::<0x18>),
+            Not => cold!(0x19, unary_op::<0x19>),
+            Byte => cold!(0x1a, binary_op::<0x1a>),
+            Shl => cold!(0x1b, binary_op::<0x1b>),
+            Shr => cold!(0x1c, binary_op::<0x1c>),
+            Sar => cold!(0x1d, binary_op::<0x1d>),
+            Clz => cold!(0x1e, unary_op::<0x1e>),
+            Pop => cold!(0x50, pop),
+            Mload => cold!(0x51, mload),
+            Mstore => cold!(0x52, mstore),
+            Mstore8 => cold!(0x53, mstore8),
+            CallDataLoad => cold!(0x35, calldataload),
+            CallDataSize => cold!(0x36, calldatasize),
+            CallValue => cold!(0x34, callvalue),
+            Caller => cold!(0x33, caller),
+            Address => cold!(0x30, address),
+            Sload => cold!(0x54, sload),
+            Tload => cold!(0x5c, tload),
+            Tstore => cold!(0x5d, tstore),
+        }
+    };
+}
+
 #[cfg(feature = "nightly-tco")]
 #[path = "threaded.rs"]
 mod dispatcher;
 #[cfg(not(feature = "nightly-tco"))]
 #[path = "sibling.rs"]
 mod dispatcher;
-use dispatcher::dispatch;
-pub(in crate::vm) use dispatcher::{Handler, handler};
+pub(in crate::vm) use dispatcher::Handler;
+
+macro_rules! handler_of_kind {
+    ($module:ident, $next:ident; $($kind:ident => $op:expr,)*) => {
+        pub(in crate::vm) fn handler(kind: K) -> Handler {
+            match kind {
+                $(K::$kind => dispatcher::$module::$kind,)*
+            }
+        }
+    };
+}
+operations!(handler_of_kind, handlers, next_scheduled);
+
+/// The handler at the Tier 1 cursor.
+#[inline(always)]
+unsafe fn next_scheduled(m: &M, _: &Frame<'_>) -> Handler {
+    unsafe { (*m.ip).handler }
+}
+
+/// The handler for the opcode at the Tier 0 cursor.
+#[inline(always)]
+unsafe fn next_cold(m: &M, f: &Frame<'_>) -> Handler {
+    let pc = m.ip.cast::<u8>();
+    // Stable sibling calls may nest, and Tier 0 has no block headers at
+    // which to unwind, so every dispatch checks the native stack.
+    #[cfg(not(feature = "nightly-tco"))]
+    if native_sp() < f.native_floor {
+        return dispatcher::cold::Yield;
+    }
+    if pc >= f.code_end {
+        // Past the end of the code the general interpreter executes STOP.
+        return dispatcher::cold::General;
+    }
+    // SAFETY: `pc` is inside the code and the table has 256 entries.
+    unsafe { *f.cold_table.add(usize::from(*pc)) }
+}
+
+const FORKS: [Fork; 15] = [
+    Fork::Frontier,
+    Fork::Homestead,
+    Fork::Tangerine,
+    Fork::Spurious,
+    Fork::Byzantium,
+    Fork::Constantinople,
+    Fork::Petersburg,
+    Fork::Istanbul,
+    Fork::Berlin,
+    Fork::London,
+    Fork::Paris,
+    Fork::Shanghai,
+    Fork::Cancun,
+    Fork::Prague,
+    Fork::Osaka,
+];
+
+/// Opcode handlers for a fork. Opcodes without a fixed shape, and opcodes
+/// the fork does not define, go to the general interpreter.
+fn cold_table(fork: Fork) -> *const Handler {
+    use dispatcher::cold as c;
+    static TABLES: std::sync::OnceLock<Vec<[Handler; 256]>> = std::sync::OnceLock::new();
+    const PUSH: [Handler; 33] = [
+        c::Push0, c::Push1, c::Push2, c::Push3, c::Push4, c::Push5, c::Push6, c::Push7, c::Push8,
+        c::Push9, c::Push10, c::Push11, c::Push12, c::Push13, c::Push14, c::Push15, c::Push16,
+        c::Push17, c::Push18, c::Push19, c::Push20, c::Push21, c::Push22, c::Push23, c::Push24,
+        c::Push25, c::Push26, c::Push27, c::Push28, c::Push29, c::Push30, c::Push31, c::Push32,
+    ];
+    const DUP: [Handler; 16] = [
+        c::Dup1, c::Dup2, c::Dup3, c::Dup4, c::Dup5, c::Dup6, c::Dup7, c::Dup8, c::Dup9, c::Dup10,
+        c::Dup11, c::Dup12, c::Dup13, c::Dup14, c::Dup15, c::Dup16,
+    ];
+    const SWAP: [Handler; 16] = [
+        c::Swap1, c::Swap2, c::Swap3, c::Swap4, c::Swap5, c::Swap6, c::Swap7, c::Swap8, c::Swap9,
+        c::Swap10, c::Swap11, c::Swap12, c::Swap13, c::Swap14, c::Swap15, c::Swap16,
+    ];
+    let tables = TABLES.get_or_init(|| {
+        FORKS
+            .iter()
+            .map(|fork| {
+                std::array::from_fn(|op| {
+                    let op = op as u8;
+                    if op == 0x55 {
+                        return c::Sstore as Handler;
+                    }
+                    if super::super::analysis::basic(op, *fork).is_none() {
+                        return c::General;
+                    }
+                    match op {
+                        0x01 => c::Add,
+                        0x02 => c::Mul,
+                        0x03 => c::Sub,
+                        0x04 => c::Div,
+                        0x05 => c::Sdiv,
+                        0x06 => c::Mod,
+                        0x07 => c::Smod,
+                        0x08 => c::AddMod,
+                        0x09 => c::MulMod,
+                        0x0b => c::SignExtend,
+                        0x10 => c::Lt,
+                        0x11 => c::Gt,
+                        0x12 => c::Slt,
+                        0x13 => c::Sgt,
+                        0x14 => c::Eq,
+                        0x15 => c::IsZero,
+                        0x16 => c::And,
+                        0x17 => c::Or,
+                        0x18 => c::Xor,
+                        0x19 => c::Not,
+                        0x1a => c::Byte,
+                        0x1b => c::Shl,
+                        0x1c => c::Shr,
+                        0x1d => c::Sar,
+                        0x1e => c::Clz,
+                        0x30 => c::Address,
+                        0x33 => c::Caller,
+                        0x34 => c::CallValue,
+                        0x35 => c::CallDataLoad,
+                        0x36 => c::CallDataSize,
+                        0x50 => c::Pop,
+                        0x51 => c::Mload,
+                        0x52 => c::Mstore,
+                        0x53 => c::Mstore8,
+                        0x54 => c::Sload,
+                        0x56 => c::Jump,
+                        0x57 => c::JumpI,
+                        0x58 => c::Pc,
+                        0x5b => c::Jumpdest,
+                        0x5c => c::Tload,
+                        0x5d => c::Tstore,
+                        0x5f..=0x7f => PUSH[usize::from(op - 0x5f)],
+                        0x80..=0x8f => DUP[usize::from(op - 0x80)],
+                        0x90..=0x9f => SWAP[usize::from(op - 0x90)],
+                        _ => c::General,
+                    }
+                })
+            })
+            .collect()
+    });
+    tables[fork as usize].as_ptr()
+}
+
+#[inline(always)]
+unsafe fn nop(_: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    CONT
+}
+
+/// Run one instruction in the general interpreter from the Tier 0 cursor.
+#[inline(always)]
+unsafe fn cold_general(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    unsafe {
+        cold_sync(m, f);
+        match f.step_one(vm) {
+            Err(()) => FAIL,
+            Ok(Some(exit)) => {
+                f.pending = Some(exit);
+                DONE
+            }
+            Ok(None) => {
+                m.gas = f.gas;
+                m.sp = f.stack.base().add(f.stack.len()).sub(1);
+                m.t = load(m.sp);
+                m.ip = f.code_start.wrapping_add(f.pc).cast();
+                CONT
+            }
+        }
+    }
+}
+/// Write the machine state back to the frame.
+#[inline(always)]
+unsafe fn cold_sync(m: &mut M, f: &mut Frame<'_>) {
+    unsafe {
+        m.sp.write(m.t);
+        let height = m.height(f);
+        f.stack.set_len(height);
+        f.gas = m.gas;
+        f.pc = m.ip.cast::<u8>().offset_from(f.code_start) as usize;
+    }
+}
+#[inline(always)]
+unsafe fn cold_yield(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe { cold_sync(m, f) };
+    YIELD
+}
+#[inline(always)]
+unsafe fn cold_pc(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        if m.height(f) >= 1024 || m.gas < 2 {
+            return FAIL;
+        }
+        m.gas -= 2;
+        let pc = m.ip.cast::<u8>();
+        m.push(U256::from(pc.offset_from(f.code_start) as usize));
+        m.ip = pc.add(1).cast();
+        CONT
+    }
+}
+#[inline(always)]
+unsafe fn cold_sstore(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let pc = m.ip;
+        let code = sstore_op(m, f, vm);
+        if code == CONT {
+            m.ip = pc.wrapping_byte_add(1);
+        }
+        code
+    }
+}
+#[inline(always)]
+unsafe fn cold_push<const N: usize>(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let pc = m.ip.cast::<u8>();
+        // The fast path reads 32 bytes after the opcode whatever the width.
+        if (f.code_end as usize) - (pc as usize) < 33 {
+            return cold_general(m, f, vm);
+        }
+        let gas = if N == 0 { 2 } else { 3 };
+        if m.height(f) >= 1024 || m.gas < gas {
+            return FAIL;
+        }
+        m.gas -= gas;
+        let value = if N == 0 {
+            U256::ZERO
+        } else {
+            crate::word::shr(load_be(pc.add(1)), U256::from(8 * (32 - N)))
+        };
+        m.push(value);
+        m.ip = pc.add(1 + N).cast();
+        CONT
+    }
+}
+/// Land a Tier 0 jump, counting it towards promotion.
+#[inline(always)]
+unsafe fn cold_land(m: &mut M, f: &mut Frame<'_>, target: U256) -> u32 {
+    let [pc, a, b, c] = *target.as_limbs();
+    if a | b | c != 0 || pc > u32::MAX as u64 {
+        return FAIL;
+    }
+    let pc = pc as usize;
+    if !f.jumps.validate(f.code_bytes(), pc) {
+        return FAIL;
+    }
+    m.ip = f.code_start.wrapping_add(pc).cast();
+    f.patience = f.patience.wrapping_sub(1);
+    if f.patience == 0 {
+        unsafe { cold_sync(m, f) };
+        return PROMOTE;
+    }
+    CONT
+}
+#[inline(always)]
+unsafe fn cold_jump(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        if m.height(f) < 1 || m.gas < 8 {
+            return FAIL;
+        }
+        m.gas -= 8;
+        let target = m.t;
+        m.drop_words(1);
+        cold_land(m, f, target)
+    }
+}
+#[inline(always)]
+unsafe fn cold_jumpi(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        if m.height(f) < 2 || m.gas < 10 {
+            return FAIL;
+        }
+        m.gas -= 10;
+        let target = m.t;
+        let condition = load(m.sp.sub(1));
+        m.drop_words(2);
+        if is_zero(condition) {
+            m.ip = m.ip.wrapping_byte_add(1);
+            return CONT;
+        }
+        cold_land(m, f, target)
+    }
+}
 
 /// Current native stack pointer, or a close approximation of it.
 #[cfg(not(feature = "nightly-tco"))]
@@ -674,12 +1103,44 @@ pub(super) fn run(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Exit> {
                 ip: f.items.add(f.ip as usize),
                 sp,
                 gas: f.gas,
-                t: sp.read(),
+                t: load(sp),
             };
-            dispatch(m, f, vm)
+            let first = next_scheduled(&m, f);
+            dispatcher::enter(first, m, f, vm)
         };
         match code {
             DONE => return Ok(f.pending.take().expect("exit recorded by step")),
+            YIELD => continue,
+            _ => return Err(()),
+        }
+    }
+}
+
+/// Run raw bytecode from the frame's `pc` in Tier 0. Returns `None` when the
+/// frame has earned promotion and is parked on a JUMPDEST.
+pub(super) fn run_cold(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Option<Exit>> {
+    f.cold_table = cold_table(vm.fork);
+    loop {
+        #[cfg(not(feature = "nightly-tco"))]
+        {
+            f.native_floor = native_sp().saturating_sub(NATIVE_STACK_BUDGET);
+        }
+        // SAFETY: the code bounds and handler table are set, and the stack
+        // holds `len` initialized words above a sentinel.
+        let code = unsafe {
+            let sp = f.stack.base().add(f.stack.len()).sub(1);
+            let m = M {
+                ip: f.code_start.wrapping_add(f.pc).cast(),
+                sp,
+                gas: f.gas,
+                t: load(sp),
+            };
+            let first = next_cold(&m, f);
+            dispatcher::enter(first, m, f, vm)
+        };
+        match code {
+            DONE => return Ok(Some(f.pending.take().expect("exit recorded by step"))),
+            PROMOTE => return Ok(None),
             YIELD => continue,
             _ => return Err(()),
         }

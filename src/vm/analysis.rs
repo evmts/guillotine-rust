@@ -154,6 +154,7 @@ pub(super) struct ColdJumps {
 const BACKSTEPS: usize = 64;
 
 impl ColdJumps {
+    #[inline]
     pub fn validate(&mut self, code: &[u8], pc: usize) -> bool {
         if code.get(pc) != Some(&0x5b) {
             return false;
@@ -163,6 +164,10 @@ impl ColdJumps {
         if self.seen[..known].contains(&key) {
             return true;
         }
+        self.prove(code, pc, key)
+    }
+    #[inline(never)]
+    fn prove(&mut self, code: &[u8], pc: usize, key: u32) -> bool {
         if let Some(map) = &mut self.map {
             return map.scan_through(code, pc);
         }
@@ -309,16 +314,15 @@ pub(super) struct Schedule {
     pub immediates: Vec<U256>,
 }
 
-/// Stack items consumed and produced, and static gas, for instructions whose
-/// cost and stack effect are fixed.
-fn basic(op: u8, f: Fork) -> Option<(i32, i32, u64)> {
-    let v = match op {
-        0x01 | 0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1a => (2, 1, 3),
+/// Stack items consumed and produced, and static gas, for opcodes whose cost
+/// and stack effect are fixed. Fork availability is separate.
+pub(super) const fn shape(op: u8) -> Option<(i32, i32, u64)> {
+    Some(match op {
+        0x01 | 0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => (2, 1, 3),
         0x02 | 0x04..=0x07 | 0x0b => (2, 1, 5),
         0x08 | 0x09 => (3, 1, 8),
         0x15 | 0x19 => (1, 1, 3),
-        0x1b..=0x1d if f >= Fork::Constantinople => (2, 1, 3),
-        0x1e if f >= Fork::Osaka => (1, 1, 5),
+        0x1e => (1, 1, 5),
         0x30 | 0x33 | 0x34 | 0x36 => (0, 1, 2),
         0x35 => (1, 1, 3),
         0x50 => (1, 0, 2),
@@ -326,25 +330,36 @@ fn basic(op: u8, f: Fork) -> Option<(i32, i32, u64)> {
         0x52 | 0x53 => (2, 0, 3),
         // SLOAD charges its whole fork-dependent cost when it runs.
         0x54 => (1, 1, 0),
-        0x5c if f >= Fork::Cancun => (1, 1, 100),
-        0x5d if f >= Fork::Cancun => (2, 0, 100),
+        0x5c => (1, 1, 100),
+        0x5d => (2, 0, 100),
         0x56 => (1, 0, 8),
         0x57 => (2, 0, 10),
         0x58 => (0, 1, 2),
         0x5b => (0, 0, 1),
-        0x5f if f >= Fork::Shanghai => (0, 1, 2),
+        0x5f => (0, 1, 2),
         0x60..=0x7f => (0, 1, 3),
         0x80..=0x8f => {
-            let n = i32::from(op - 0x7f);
+            let n = (op - 0x7f) as i32;
             (n, n + 1, 3)
         }
         0x90..=0x9f => {
-            let n = i32::from(op - 0x8e);
+            let n = (op - 0x8e) as i32;
             (n, n, 3)
         }
         _ => return None,
+    })
+}
+
+/// `shape` for the opcodes the fork defines.
+pub(super) fn basic(op: u8, f: Fork) -> Option<(i32, i32, u64)> {
+    let available = match op {
+        0x1b..=0x1d => f >= Fork::Constantinople,
+        0x1e => f >= Fork::Osaka,
+        0x5c | 0x5d => f >= Fork::Cancun,
+        0x5f => f >= Fork::Shanghai,
+        _ => true,
     };
-    Some(v)
+    if available { shape(op) } else { None }
 }
 
 /// Stack effect of instructions that run through the general interpreter

@@ -26,6 +26,10 @@ pub(super) struct Frame<'a> {
     jump_table: *const u32,
     jump_len: usize,
     immediates: *const U256,
+    // Tier 0 dispatch: the code bounds and the fork's opcode handler table.
+    code_start: *const u8,
+    code_end: *const u8,
+    cold_table: *const hot::Handler,
     /// Tier 1 cursor: the stream index at which to resume.
     ip: u32,
     pending: Option<Exit>,
@@ -98,10 +102,15 @@ impl<'a> Frame<'a> {
             jump_table: std::ptr::null(),
             jump_len: 0,
             immediates: std::ptr::null(),
+            code_start: std::ptr::null(),
+            code_end: std::ptr::null(),
+            cold_table: std::ptr::null(),
             ip: 0,
             pending: None,
             native_floor: 0,
         };
+        let code = frame.code_bytes().as_ptr_range();
+        (frame.code_start, frame.code_end) = (code.start, code.end);
         if let Some(schedule) = invocation.schedule {
             frame.attach(schedule);
         }
@@ -179,7 +188,7 @@ impl<'a> Frame<'a> {
             if self.schedule.is_some() {
                 return hot::run(self, vm);
             }
-            match self.step::<true>(vm)? {
+            match hot::run_cold(self, vm)? {
                 Some(exit) => return Ok(exit),
                 None => self.promote(vm),
             }
@@ -191,8 +200,9 @@ impl<'a> Frame<'a> {
         self.step::<false>(vm)
     }
 
-    // Tier 0 stays in this loop until the frame exits or earns promotion.
-    // Tier 1 runs single instructions that its schedule does not specialize.
+    // The general interpreter. Both tiers call it for single instructions
+    // they do not specialize. With COLD set it keeps going until the frame
+    // exits or earns promotion, which is the reference Tier 0 loop.
     #[inline(always)]
     fn step<const COLD: bool>(&mut self, vm: &mut Vm) -> EvmResult<Option<Exit>> {
         let code = self.code_bytes();

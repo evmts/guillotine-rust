@@ -1,8 +1,8 @@
 //! Tail-call dispatch for the `nightly-tco` build. Each operation becomes a
 //! `preserve_none` handler whose arguments carry the machine state in
-//! registers: stream cursor, stack pointer, gas, and the four limbs of the
-//! top stack word. A handler ends by tail-calling the handler stored at the
-//! cursor, so dispatch never returns to a loop and never grows the stack.
+//! registers: cursor, stack pointer, gas, and the four limbs of the top
+//! stack word. A handler ends by tail-calling its successor, so dispatch
+//! never returns to a loop and never grows the native stack.
 use super::*;
 
 pub(in crate::vm) type Handler = extern "rust-preserve-none" fn(
@@ -17,13 +17,15 @@ pub(in crate::vm) type Handler = extern "rust-preserve-none" fn(
     &mut Vm<'_>,
 ) -> u32;
 
+/// Generate module `$module` with one handler per operation. `$next` picks
+/// the successor from the machine state.
 macro_rules! tail_handlers {
-    ($($kind:ident => $op:expr,)*) => {
-        #[allow(non_snake_case)]
-        mod handlers {
+    ($module:ident, $next:ident; $($kind:ident => $op:expr,)*) => {
+        #[allow(non_snake_case, dead_code, unused_unsafe)]
+        pub(super) mod $module {
             use super::*;
             $(
-                pub(super) extern "rust-preserve-none" fn $kind(
+                pub(in crate::vm) extern "rust-preserve-none" fn $kind(
                     ip: *const Word, sp: *mut U256, gas: u64,
                     t0: u64, t1: u64, t2: u64, t3: u64,
                     f: &mut Frame<'_>, vm: &mut Vm<'_>,
@@ -34,26 +36,19 @@ macro_rules! tail_handlers {
                     if code != CONT {
                         return code;
                     }
-                    // SAFETY: an operation leaves the cursor on a handler word.
-                    let next = unsafe { (*m.ip).handler };
+                    // SAFETY: the operation left the cursor on its successor.
+                    let next = unsafe { $next(&m, f) };
                     let [t0, t1, t2, t3] = m.t.into_limbs();
                     become next(m.ip, m.sp, m.gas, t0, t1, t2, t3, f, vm)
                 }
             )*
         }
-
-        pub(in crate::vm) fn handler(kind: K) -> Handler {
-            match kind {
-                $(K::$kind => handlers::$kind,)*
-            }
-        }
     };
 }
-operations!(tail_handlers);
+operations!(tail_handlers, handlers, next_scheduled);
+cold_operations!(tail_handlers, cold, next_cold);
 
-pub(super) unsafe fn dispatch(m: M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
-    // SAFETY: the cursor starts on a handler word.
-    let first = unsafe { (*m.ip).handler };
+pub(super) unsafe fn enter(first: Handler, m: M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
     let [t0, t1, t2, t3] = m.t.into_limbs();
     first(m.ip, m.sp, m.gas, t0, t1, t2, t3, f, vm)
 }
