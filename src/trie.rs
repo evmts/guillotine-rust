@@ -128,22 +128,70 @@ pub fn state_root(world: &World) -> B256 {
     )
 }
 
+/// Concatenated RLP log entries. Checkpoints refer to byte offsets, including
+/// when a nested call reverts after emitting several events.
+#[derive(Debug, Default)]
+pub struct EncodedLogs(pub(crate) Vec<u8>);
+
+fn header_len(len: usize) -> usize {
+    if len < 56 {
+        1
+    } else {
+        1 + (usize::BITS - len.leading_zeros()).div_ceil(8) as usize
+    }
+}
+
+fn append_header(out: &mut Vec<u8>, prefix: u8, len: usize) {
+    if len < 56 {
+        out.push(prefix + len as u8);
+    } else {
+        let width = header_len(len) - 1;
+        out.push(prefix + 55 + width as u8);
+        out.extend_from_slice(&len.to_be_bytes()[size_of::<usize>() - width..]);
+    }
+}
+
+impl EncodedLogs {
+    pub(crate) fn append(&mut self, address: Address, topics: &[B256], data: &[u8]) {
+        let topics_len = 33 * topics.len();
+        let scalar = data.len() == 1 && data[0] < 128;
+        let data_len = data.len() + if scalar { 0 } else { header_len(data.len()) };
+        let len = 21 + header_len(topics_len) + topics_len + data_len;
+        let out = &mut self.0;
+        out.reserve(header_len(len) + len);
+        append_header(out, 0xc0, len);
+        out.push(0x94);
+        out.extend_from_slice(address.as_slice());
+        append_header(out, 0xc0, topics_len);
+        for topic in topics {
+            out.push(0xa0);
+            out.extend_from_slice(topic.as_slice());
+        }
+        if !scalar {
+            append_header(out, 0x80, data.len());
+        }
+        out.extend_from_slice(data);
+    }
+
+    pub fn hash(&self) -> B256 {
+        if self.0.is_empty() {
+            return keccak256([0xc0]);
+        }
+        let mut header = Vec::with_capacity(9);
+        append_header(&mut header, 0xc0, self.0.len());
+        let mut hash = alloy_primitives::Keccak256::new();
+        hash.update(header);
+        hash.update(&self.0);
+        hash.finalize()
+    }
+}
+
 pub fn logs_hash(logs: &[(Address, Vec<B256>, Vec<u8>)]) -> B256 {
-    let entries = logs
-        .iter()
-        .map(|(address, topics, data)| {
-            let topics = topics
-                .iter()
-                .map(|t| rlp_bytes(t.as_slice()))
-                .collect::<Vec<_>>();
-            rlp_list(&[
-                rlp_bytes(address.as_slice()),
-                rlp_list(&topics),
-                rlp_bytes(data),
-            ])
-        })
-        .collect::<Vec<_>>();
-    keccak256(rlp_list(&entries))
+    let mut encoded = EncodedLogs::default();
+    for (address, topics, data) in logs {
+        encoded.append(*address, topics, data);
+    }
+    encoded.hash()
 }
 
 #[cfg(test)]

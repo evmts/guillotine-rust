@@ -348,11 +348,11 @@ fn authorize(vm: &mut Vm<'_>, chain_id: U256, auth: &Authorization) {
 }
 
 #[derive(Debug)]
-pub struct Receipt {
+pub struct Receipt<L = Vec<crate::vm::Event>> {
     pub success: bool,
     pub gas_used: u64,
     pub output: Vec<u8>,
-    pub logs: Vec<(Address, Vec<B256>, Vec<u8>)>,
+    pub logs: L,
 }
 
 pub fn apply(
@@ -373,6 +373,74 @@ pub fn apply_cached(
     max_blobs: u64,
     cache: &mut CodeCache,
 ) -> Result<Receipt, InvalidTx> {
+    apply_mode::<0, _>(fork, state, env, tx, max_blobs, cache)
+}
+
+/// Apply the transaction with logs written directly to a single RLP buffer.
+pub fn apply_encoded(
+    fork: Fork,
+    state: &mut World,
+    env: &Env,
+    tx: &Transaction,
+    max_blobs: u64,
+    cache: &mut CodeCache,
+) -> Result<Receipt<crate::trie::EncodedLogs>, InvalidTx> {
+    apply_mode::<0, _>(fork, state, env, tx, max_blobs, cache)
+}
+
+/// Execute a diagnostic replay using the cache's installed recorder.
+pub fn apply_diagnostic(
+    fork: Fork,
+    state: &mut World,
+    env: &Env,
+    tx: &Transaction,
+    max_blobs: u64,
+    cache: &mut CodeCache,
+) -> Result<Receipt<crate::trie::EncodedLogs>, InvalidTx> {
+    if cache.recorder().is_step_trace() {
+        apply_mode::<1, _>(fork, state, env, tx, max_blobs, cache)
+    } else {
+        apply_mode::<2, _>(fork, state, env, tx, max_blobs, cache)
+    }
+}
+
+/// Count logical source instructions independently of speculative block guards.
+pub fn apply_opcode_census(
+    fork: Fork,
+    state: &mut World,
+    env: &Env,
+    tx: &Transaction,
+    max_blobs: u64,
+    cache: &mut CodeCache,
+) -> Result<Receipt<crate::trie::EncodedLogs>, InvalidTx> {
+    apply_mode::<3, _>(fork, state, env, tx, max_blobs, cache)
+}
+
+trait LogOutput {
+    const ENCODE: bool;
+    fn take(vm: &mut Vm) -> Self;
+}
+impl LogOutput for Vec<crate::vm::Event> {
+    const ENCODE: bool = false;
+    fn take(vm: &mut Vm) -> Self {
+        std::mem::take(&mut vm.logs)
+    }
+}
+impl LogOutput for crate::trie::EncodedLogs {
+    const ENCODE: bool = true;
+    fn take(vm: &mut Vm) -> Self {
+        vm.encoded_logs.take().unwrap()
+    }
+}
+
+fn apply_mode<const MODE: u8, L: LogOutput>(
+    fork: Fork,
+    state: &mut World,
+    env: &Env,
+    tx: &Transaction,
+    max_blobs: u64,
+    cache: &mut CodeCache,
+) -> Result<Receipt<L>, InvalidTx> {
     let v = validate(fork, state, env, tx, max_blobs)?;
     let sender = state.entry(tx.sender).or_default();
     sender.nonce += 1;
@@ -383,6 +451,9 @@ pub fn apply_cached(
     frame_env.gas_price = v.price;
     frame_env.blob_hashes.clone_from(&tx.blob_hashes);
     let mut vm = Vm::new(fork, state, frame_env);
+    if L::ENCODE {
+        vm.encoded_logs = Some(Default::default());
+    }
     vm.attach_cache(cache);
     for (address, slots) in &tx.access_list {
         vm.warm_address(*address);
@@ -404,14 +475,14 @@ pub fn apply_cached(
                 vm.warm_address(target);
             }
         }
-        vm.call(tx.sender, to, tx.value, &tx.data, available)
+        vm.call_mode::<MODE>(tx.sender, to, tx.value, &tx.data, available)
     } else {
         let hash = keccak256(rlp_list(&[
             rlp_bytes(tx.sender.as_slice()),
             rlp_uint(tx.nonce),
         ]));
         let address = Address::from_slice(&hash[12..]);
-        vm.create(tx.sender, address, tx.value, &tx.data, available)
+        vm.create_mode::<MODE>(tx.sender, address, tx.value, &tx.data, available)
     };
     let burned = v.gas_limit - outcome.gas_remaining;
     let cap = burned / if fork >= Fork::London { 5 } else { 2 };
@@ -426,7 +497,7 @@ pub fn apply_cached(
         success: outcome.success,
         gas_used,
         output: outcome.output,
-        logs: std::mem::take(&mut vm.logs),
+        logs: L::take(&mut vm),
     })
 }
 

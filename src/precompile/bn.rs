@@ -1,11 +1,11 @@
 use super::{Fork, Output, metered, padded};
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
-use ark_ff::{BigInteger, PrimeField, Zero};
+use ark_ff::{BigInt, BigInteger, PrimeField, Zero};
 
 fn field(b: &[u8]) -> Result<Fq, ()> {
-    let x = Fq::from_be_bytes_mod_order(b);
-    (x.into_bigint().to_bytes_be() == b).then_some(x).ok_or(())
+    let limbs = alloy_primitives::U256::from_be_slice(b).into_limbs();
+    Fq::from_bigint(BigInt(limbs)).ok_or(())
 }
 
 fn g1(b: &[u8]) -> Result<G1Affine, ()> {
@@ -65,16 +65,23 @@ pub(super) fn run(id: u16, fork: Fork, input: &[u8], gas: u64) -> Output {
                     }
                     let mut left = Vec::new();
                     let mut right = Vec::new();
-                    for pair in input.chunks_exact(192) {
-                        let p = g1(&pair[..64])?;
+                    // Bilinearity lets consecutive pairs sharing a G2 input
+                    // share its subgroup check and one Miller-loop operand.
+                    let mut pairs = input.chunks_exact(192).peekable();
+                    while let Some(pair) = pairs.next() {
                         let q = g2(&pair[64..])?;
-                        if !p.is_zero() && !q.is_zero() {
-                            left.push(p);
+                        let mut sum = g1(&pair[..64])?.into_group();
+                        while let Some(next) = pairs.next_if(|p| p[64..] == pair[64..]) {
+                            sum += g1(&next[..64])?;
+                        }
+                        if !sum.is_zero() && !q.is_zero() {
+                            left.push(sum.into_affine());
                             right.push(q);
                         }
                     }
                     let mut word = vec![0; 32];
-                    word[31] = Bn254::multi_pairing(left, right).is_zero() as u8;
+                    word[31] =
+                        (left.is_empty() || Bn254::multi_pairing(left, right).is_zero()) as u8;
                     Ok(word)
                 },
             )

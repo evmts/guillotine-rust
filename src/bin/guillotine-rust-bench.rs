@@ -2,8 +2,8 @@
 use alloy_primitives::{Address, U256};
 use guillotine_rust::{
     Fork,
-    tx::{Transaction, apply_cached},
-    vm::{Account, CodeCache, Env, Tiering, World},
+    tx::{Transaction, apply_diagnostic, apply_encoded, apply_opcode_census},
+    vm::{Account, CodeCache, Env, Tiering, World, trace::Recorder},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -12,6 +12,7 @@ use std::{
     error::Error,
     fs,
     hint::black_box,
+    io::{self, BufWriter, Write},
     time::{Duration, Instant},
 };
 
@@ -142,6 +143,8 @@ impl Workload {
 }
 struct Options {
     workload: String,
+    trace: Option<String>,
+    profile: Option<String>,
     mode: String,
     warmup: usize,
     min: usize,
@@ -152,6 +155,8 @@ impl Options {
     fn parse() -> Result<Self> {
         let mut o = Self {
             workload: String::new(),
+            trace: None,
+            profile: None,
             mode: "warm".into(),
             warmup: 20,
             min: 15,
@@ -164,6 +169,8 @@ impl Options {
                 .next()
                 .ok_or_else(|| format!("missing value for {key}"))?;
             match key.as_str() {
+                "--trace" => o.trace = Some(val),
+                "--trace-profile" => o.profile = Some(val),
                 "--workload" => o.workload = val,
                 "--engine" if val == "guillotine-rust" => (),
                 "--mode" if matches!(val.as_str(), "cold" | "warm") => o.mode = val,
@@ -177,14 +184,38 @@ impl Options {
         if o.workload.is_empty() || o.min == 0 || o.min > o.max {
             return Err("expected --workload and 1 <= min-samples <= max-samples".into());
         }
+        if o.trace.is_some() && o.trace == o.profile {
+            return Err("step trace and profile need distinct destinations".into());
+        }
         Ok(o)
     }
+}
+
+fn writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
+    Ok(if path == "-" {
+        Box::new(BufWriter::new(io::stdout()))
+    } else {
+        Box::new(BufWriter::new(fs::File::create(path)?))
+    })
 }
 
 fn main() -> Result<()> {
     let opts = Options::parse()?;
     let workload: Workload = serde_json::from_slice(&fs::read(&opts.workload)?)?;
     let (fork, env, initial, tx) = workload.setup()?;
+    let max_blobs = if fork >= Fork::Prague { 9 } else { 6 };
+    if let Some(path) = &opts.trace {
+        let mut cache = CodeCache::diagnostic(Tiering::Adaptive, Recorder::steps(writer(path)?));
+        let r = apply_diagnostic(fork, &mut initial.clone(), &env, &tx, max_blobs, &mut cache)?;
+        let recorder = cache.recorder();
+        let summary = json!({"summary":true,"engine":"guillotine-rust","workload":workload.name,
+            "success":r.success,"gas_used":r.gas_used,"output_hex":format!("0x{}",hex::encode(r.output)),
+            "steps":recorder.step_count()});
+        recorder.finish_steps(&summary)?;
+        if opts.profile.is_none() {
+            return Ok(());
+        }
+    }
     // A warm sample models a node whose code cache is hot: the cache persists
     // and analyzes code on its second entry. A cold sample starts from an
     // empty cache with adaptive promotion, so every analysis it triggers is
@@ -196,17 +227,72 @@ fn main() -> Result<()> {
             cache = CodeCache::default();
         }
         let start = Instant::now();
-        let r = black_box(apply_cached(
-            fork,
-            &mut world,
-            &env,
-            &tx,
-            if fork >= Fork::Prague { 9 } else { 6 },
-            &mut cache,
+        let r = black_box(apply_encoded(
+            fork, &mut world, &env, &tx, max_blobs, &mut cache,
         ))?;
         let elapsed = start.elapsed();
         Ok(((r.success, r.gas_used, r.output), elapsed))
     };
+    if let Some(path) = &opts.profile {
+        let warm = opts.mode == "warm";
+        let mut instrumented = CodeCache::diagnostic(
+            if warm {
+                Tiering::Eager
+            } else {
+                Tiering::Adaptive
+            },
+            Recorder::profile(),
+        );
+        if warm {
+            for _ in 0..2 {
+                sample()?;
+                apply_diagnostic(
+                    fork,
+                    &mut initial.clone(),
+                    &env,
+                    &tx,
+                    max_blobs,
+                    &mut instrumented,
+                )?;
+            }
+            *instrumented.recorder() = Recorder::profile();
+        }
+        let (expected, elapsed) = sample()?;
+        let r = apply_diagnostic(
+            fork,
+            &mut initial.clone(),
+            &env,
+            &tx,
+            max_blobs,
+            &mut instrumented,
+        )?;
+        if (r.success, r.gas_used, &r.output) != (expected.0, expected.1, &expected.2) {
+            return Err("profile replay disagrees with uninstrumented execution".into());
+        }
+        let census = apply_opcode_census(
+            fork,
+            &mut initial.clone(),
+            &env,
+            &tx,
+            max_blobs,
+            &mut instrumented,
+        )?;
+        if (census.success, census.gas_used, &census.output)
+            != (expected.0, expected.1, &expected.2)
+        {
+            return Err("opcode census disagrees with uninstrumented execution".into());
+        }
+        let mut record = instrumented.recorder().counters(fork);
+        record.as_object_mut().unwrap().extend(json!({"schema_version":1,"engine":"guillotine-rust",
+            "workload":workload.name,"mode":opts.mode,"success":r.success,"gas_used":r.gas_used,
+            "output_hex":format!("0x{}", hex::encode(r.output)),"wall_ns":elapsed.as_nanos() as u64})
+            .as_object().unwrap().clone());
+        let mut out = writer(path)?;
+        serde_json::to_writer(&mut out, &record)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        return Ok(());
+    }
     let (expected, _) = sample()?;
     if !expected.0 {
         println!(

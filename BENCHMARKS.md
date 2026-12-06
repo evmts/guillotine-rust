@@ -1,5 +1,40 @@
 # Guillotine Rust benchmarks
 
+## Cross-language tracing and regional compilation
+
+Cloudflare ran the 214 development workloads on nightly Rust with `nightly-tco` and the paired Zig binary. Speedups here are Zig median time divided by Rust median time. The fleet score weights micro, combination and realistic workloads at 35%, 30% and 35%.
+
+| 214-workload result | Fleet board before sprint | This sprint |
+|---|---:|---:|
+| Warm | 0.908× | 0.972× |
+| Cold | 0.849× | 0.935× |
+| Warm/cold composite | | 0.959× |
+
+Rust matched Zig on all 214 workloads in both modes. It won 100 warm and 99 cold. The 1.15× target remains open. The fleet run pinned both engines to one CPU, used three warmups and 15–75 samples, and targeted 120 ms per workload. Cloudflare job `524ffc93d3a03ebd18567627`.
+
+| Workload | Warm speedup | Cold speedup |
+|---|---:|---:|
+| Empty KECCAK256 burst | 1.94× | 1.98× |
+| 2,048-entry jump table | 0.99× | 0.87× |
+| Repeated STATICCALL (45-workload suite) | 0.66× | 0.62× |
+| Curve StableSwap (45-workload suite) | 0.67× | 0.38× |
+
+On the independent 45-workload suite, the geometric mean speedup was 0.690× warm and 0.550× cold on stable, and 0.772× warm and 0.680× cold on nightly. Regional compilation still costs time on contracts that spread execution over many destinations.
+
+| Verification | Stable 1.100.1 | Nightly 1.102.0 with tail calls |
+|---|---:|---:|
+| Release unit and binary tests | 49 passed | 49 passed |
+| EEST v21.0.3 with `--verify-tiers` | 66,652/66,652 | 66,652/66,652 |
+| Zig parity on 45 workloads × 2 modes | 90/90 | 90/90 |
+| Step trace and cold/warm profile checks | 4/4 workloads | 4/4 workloads |
+| Cloudflare job | `2d58ae664a8f1ac52a2cb6a6` | `5806a2e02cdd9f489ab6998e` |
+
+The trace checks decoded every emitted record, compared opcode and trigram frequencies with the profile, and checked final gas and output against the timed run. The fixtures covered `counter` (54 opcodes), `loop_staticcall` (6,920), `deep_call_revert` (1,316) and the direct SHA-256 precompile (zero EVM opcodes).
+
+The C++23 and Rust step traces also matched on all four fixtures, including PC, opcode, gas, depth, stack, memory size, refund and the final receipt. Cloudflare job `905bd4d19af2214d5b2338ed`.
+
+## Previous 45-workload baseline
+
 Both Rust builds match Zig Guillotine on success, charged gas, and every output byte for all 45 workloads in both modes. After the optimization sprint recorded in [PERF_REVIEW.md](PERF_REVIEW.md), nightly Rust runs within **1.21× of Zig cold** and **1.26× warm**, down from 3.93× and 2.37×. Stable Rust runs within **1.48× cold** and **1.49× warm**, down from 3.59× and 2.87×.
 
 | Build | Mode | Before: Rust time / Zig time | After | After, repeat run | Workloads at or under Zig | Workloads over 2× |

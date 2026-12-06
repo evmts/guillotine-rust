@@ -224,3 +224,48 @@ fn inline_call_results_do_not_disturb_tier_zero() {
         assert_eq!(execute(&program, Fork::Osaka, 100_000, &mut cache), first);
     }
 }
+
+#[test]
+fn arithmetic_fusions_match_raw_gas_stack_and_memory() {
+    let mut programs = vec![
+        vec![0x60, 7, 0x60, 6, 0x80, 0x91, 2, 0x90, 3],
+        vec![0x60, 7, 0x60, 6, 0x80, 0x91, 1, 0x90, 3],
+        vec![0x60, 42, 0x60, 32, 0x52, 0x60, 8, 0x60, 24, 0x81, 1, 0x51],
+    ];
+    for shift in [0, 63, 191, 192, 254, 255, 256, 300u16] {
+        let mut code = vec![0x7f];
+        code.extend([0x9d; 32]);
+        code.extend([0x60, 9, 0x52, 0x60, 9, 0x51, 0x61]);
+        code.extend(shift.to_be_bytes());
+        code.extend([0x1d, 0x59, 0x18]);
+        programs.push(code);
+    }
+    for cmp in [0x10, 0x11, 0x14] {
+        for dup in [0x80, 0x81, 0x82] {
+            programs.push(vec![
+                0x60, 1, 0x60, 2, 0x81, dup, cmp, 0x60, 12, 0x57, 0x60, 99, 0x5b,
+            ]);
+        }
+    }
+    for mut code in programs {
+        code.extend([0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+        assert!(both(&code, Fork::Osaka, 10000).success);
+    }
+}
+
+#[test]
+fn region_exits_validate_push_data_and_resume_at_full_code_pc() {
+    for target in [1001, 1002] {
+        let mut code = vec![0x60, 3, 0x56, 0x5b, 0x61];
+        code.extend((target as u16).to_be_bytes());
+        code.push(0x56);
+        code.resize(1000, 0);
+        code.extend([0x60, 0x5b, 0x5b, 0x58, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+        let mut cache = CodeCache::with_tiering(Tiering::FirstJump);
+        let result = execute(&code, Fork::Osaka, 300, &mut cache);
+        assert_eq!(result.success, target == 1002);
+        if result.success {
+            assert_eq!(U256::from_be_slice(&result.output), U256::from(1003));
+        }
+    }
+}

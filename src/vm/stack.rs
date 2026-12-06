@@ -28,24 +28,45 @@ pub(super) unsafe fn load(slot: *const U256) -> U256 {
 }
 
 pub(super) struct Stack {
-    slots: Box<[MaybeUninit<U256>]>,
+    slots: Vec<MaybeUninit<U256>>,
+    start: usize,
     len: usize,
 }
 
 impl Default for Stack {
     fn default() -> Self {
-        let mut slots = Box::new_uninit_slice(LIMIT + 1);
-        slots[0].write(U256::ZERO);
-        Self { slots, len: 0 }
+        Self::window(Vec::new(), 0)
     }
 }
 
 impl Stack {
+    fn window(mut slots: Vec<MaybeUninit<U256>>, start: usize) -> Self {
+        let end = start + LIMIT + 1;
+        if slots.len() < end {
+            slots.resize_with(end, MaybeUninit::uninit);
+        }
+        slots[start].write(U256::ZERO);
+        Self {
+            slots,
+            start,
+            len: 0,
+        }
+    }
+    /// The active leaf owns the allocation. Suspended frames retain offsets,
+    /// so growing the slab between dispatches cannot invalidate a live pointer.
+    pub fn child(&mut self) -> Self {
+        let start = self.start + self.len + 1;
+        Self::window(std::mem::take(&mut self.slots), start)
+    }
+    pub fn reclaim(&mut self, child: Self) {
+        debug_assert!(self.slots.is_empty());
+        self.slots = child.slots;
+    }
     /// Address of the first EVM word. `base().sub(1)` is the sentinel.
     #[inline(always)]
     pub fn base(&mut self) -> *mut U256 {
         // SAFETY: the allocation always holds LIMIT + 1 slots.
-        unsafe { self.slots.as_mut_ptr().add(1).cast() }
+        unsafe { self.slots.as_mut_ptr().add(self.start + 1).cast() }
     }
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -56,6 +77,12 @@ impl Stack {
     pub unsafe fn set_len(&mut self, len: usize) {
         debug_assert!(len <= LIMIT);
         self.len = len;
+    }
+    pub fn words(&self) -> &[U256] {
+        // SAFETY: slots 1 through len contain initialized stack words.
+        unsafe {
+            std::slice::from_raw_parts(self.slots.as_ptr().add(self.start + 1).cast(), self.len)
+        }
     }
     pub fn clear(&mut self) {
         self.len = 0;

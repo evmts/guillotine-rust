@@ -2,7 +2,7 @@
 use alloy_primitives::{Address, B256, U256, keccak256};
 use guillotine_rust::{
     Fork,
-    trie::{logs_hash, state_root},
+    trie::{EncodedLogs, state_root},
     tx::{self, Transaction},
     vm::{Account, CodeCache, Env, Tiering, World},
 };
@@ -259,7 +259,7 @@ fn execute(
         let result = transaction
             .as_ref()
             .map_err(|e| *e)
-            .and_then(|tx| tx::apply_cached(fork, &mut world, env, tx, max_blobs, cache));
+            .and_then(|tx| tx::apply_encoded(fork, &mut world, env, tx, max_blobs, cache));
         check_post(&world, post, result)
     };
     // The first pass starts in Tier 0 with adaptive promotion.
@@ -274,13 +274,16 @@ fn execute(
     // A fresh cache that promotes at the first taken jump covers the
     // mid-frame switch between tiers.
     let switched = pass(&mut CodeCache::with_tiering(Tiering::FirstJump));
-    verify_replay(first, vec![("scheduled", scheduled), ("switched", switched)])
+    verify_replay(
+        first,
+        vec![("scheduled", scheduled), ("switched", switched)],
+    )
 }
 
 fn check_post(
     world: &World,
     post: &Post<'_>,
-    result: Result<tx::Receipt, tx::InvalidTx>,
+    result: Result<tx::Receipt<EncodedLogs>, tx::InvalidTx>,
 ) -> Result<Observed, String> {
     let mut errors = Vec::new();
     let (observed, logs) = match (post.exception.as_deref(), result) {
@@ -315,7 +318,7 @@ fn check_post(
             if !expected.split('|').any(|name| name.trim() == error.name()) {
                 return Err(format!("expected {expected}, got {}", error.name()));
             }
-            (Observed::Rejected(error.name()), Vec::new())
+            (Observed::Rejected(error.name()), EncodedLogs::default())
         }
     };
     let actual_root = state_root(world);
@@ -331,7 +334,7 @@ fn check_post(
             post.hash
         ));
     }
-    let actual_logs = logs_hash(&logs);
+    let actual_logs = logs.hash();
     if actual_logs != hash(post.logs)? {
         errors.push(format!("expected logs {}, got {actual_logs}", post.logs));
     }

@@ -8,22 +8,76 @@ fn narrow(x: U256) -> bool {
     b | c | d == 0
 }
 
-/// Compute the low four limbs of the product. Each partial product plus its
-/// destination limb and incoming carry fits in a single u128.
+/// Truncated four-column product. Only the first six products need a high half.
 #[inline(always)]
 fn mul_low(x: U256, y: U256) -> U256 {
-    let mut out = [0; 4];
-    for (i, &left) in x.as_limbs().iter().enumerate() {
-        let mut carry = 0;
-        for (dst, &right) in out[i..].iter_mut().zip(y.as_limbs()) {
-            let sum = u128::from(left) * u128::from(right) + u128::from(*dst) + carry;
-            *dst = sum as u64;
-            carry = sum >> 64;
-        }
-    }
-    U256::from_limbs(out)
+    let [a, b, c, d] = x.into_limbs();
+    let [e, f, g, h] = y.into_limbs();
+    let product = |x: u64, y: u64| u128::from(x) * u128::from(y);
+    let low = |x: u128| u128::from(x as u64);
+    let (ae, af, be) = (product(a, e), product(a, f), product(b, e));
+    let (ag, bf, ce) = (product(a, g), product(b, f), product(c, e));
+    let col1 = (ae >> 64) + low(af) + low(be);
+    let col2 = (col1 >> 64) + (af >> 64) + (be >> 64) + low(ag) + low(bf) + low(ce);
+    let carry = (col2 >> 64) + (ag >> 64) + (bf >> 64) + (ce >> 64);
+    let col3 = (carry as u64)
+        .wrapping_add(a.wrapping_mul(h))
+        .wrapping_add(b.wrapping_mul(g))
+        .wrapping_add(c.wrapping_mul(f))
+        .wrapping_add(d.wrapping_mul(e));
+    U256::from_limbs([ae as u64, col1 as u64, col2 as u64, col3])
 }
 
+/// Normalized one-limb divisor for Möller–Granlund reciprocal division.
+#[derive(Clone, Copy)]
+pub(crate) struct LimbDivisor {
+    divisor: u64,
+    inverse: u64,
+    shift: u32,
+}
+impl LimbDivisor {
+    pub fn new(value: u64) -> Self {
+        debug_assert_ne!(value, 0);
+        let shift = value.leading_zeros();
+        let divisor = value << shift;
+        let inverse = (u128::MAX / u128::from(divisor)) as u64;
+        Self {
+            divisor,
+            inverse,
+            shift,
+        }
+    }
+    #[inline]
+    pub fn divide(self, value: U256) -> (U256, u64) {
+        let limbs = value.as_limbs();
+        let mut quotient = [0; 4];
+        let mut rem = if self.shift == 0 {
+            0
+        } else {
+            limbs[3] >> (64 - self.shift)
+        };
+        for i in (0..4).rev() {
+            let mut digit = limbs[i] << self.shift;
+            if i > 0 && self.shift != 0 {
+                digit |= limbs[i - 1] >> (64 - self.shift);
+            }
+            let estimate = (u128::from(self.inverse) * u128::from(rem))
+                .wrapping_add((u128::from(rem) << 64) | u128::from(digit));
+            let mut q = ((estimate >> 64) as u64).wrapping_add(1);
+            rem = digit.wrapping_sub(q.wrapping_mul(self.divisor));
+            if rem > estimate as u64 {
+                q = q.wrapping_sub(1);
+                rem = rem.wrapping_add(self.divisor);
+            }
+            if rem >= self.divisor {
+                q = q.wrapping_add(1);
+                rem -= self.divisor;
+            }
+            quotient[i] = q;
+        }
+        (U256::from_limbs(quotient), rem >> self.shift)
+    }
+}
 #[inline(always)]
 fn sign_mask(x: U256) -> U256 {
     let mask = ((x.as_limbs()[3] as i64) >> 63) as u64;
@@ -47,9 +101,56 @@ fn divrem<const REM: bool>(a: U256, b: U256) -> U256 {
         let (x, y) = (a.as_limbs()[0], b.as_limbs()[0]);
         return U256::from(if REM { x % y } else { x / y });
     }
+    if narrow(b) {
+        let (q, r) = LimbDivisor::new(b.as_limbs()[0]).divide(a);
+        return if REM { U256::from(r) } else { q };
+    }
     // ruint dispatches wide divisors to normalized Knuth division.
     let (q, r) = a.div_rem(b);
     if REM { r } else { q }
+}
+
+/// Reduction constants for a literal modulus in a scheduled arithmetic instruction.
+pub(crate) struct Modulus {
+    pub value: U256,
+    r2: U256,
+    inverse: u64,
+}
+impl Modulus {
+    pub fn new(value: U256) -> Self {
+        let limb = value.as_limbs()[0];
+        if limb & 1 == 0 || value.bit_len() <= 64 {
+            return Self {
+                value,
+                r2: U256::ZERO,
+                inverse: 0,
+            };
+        }
+        let mut inverse = 1u64;
+        // Newton iteration doubles the number of correct low bits each time.
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(limb.wrapping_mul(inverse)));
+        }
+        let radix = value.wrapping_neg() % value;
+        Self {
+            value,
+            r2: radix.mul_mod(radix, value),
+            inverse: inverse.wrapping_neg(),
+        }
+    }
+    #[inline]
+    pub fn eval<const OP: u8>(&self, x: U256, y: U256) -> U256 {
+        let m = self.value;
+        if OP == 9 && self.inverse != 0 && lt(x, m) && lt(y, m) {
+            let product = if eq(x, y) {
+                x.square_redc(m, self.inverse)
+            } else {
+                x.mul_redc(y, m, self.inverse)
+            };
+            return product.mul_redc(self.r2, m, self.inverse);
+        }
+        ternary(OP, x, y, m)
+    }
 }
 
 /// Unsigned comparison as the borrow out of a four-limb subtraction.
@@ -200,7 +301,17 @@ pub fn ternary(op: u8, a: U256, b: U256, modulus: U256) -> U256 {
         return U256::from(result % u128::from(modulus.as_limbs()[0]));
     }
     match op {
-        8 => a.add_mod(b, modulus),
+        8 => {
+            let (sum, carry) = a.overflowing_add(b);
+            let (reduced, borrow) = sum.overflowing_sub(modulus);
+            if !carry && borrow {
+                sum
+            } else if (!carry || borrow) && lt(reduced, modulus) {
+                reduced
+            } else {
+                a.add_mod(b, modulus)
+            }
+        }
         9 => a.mul_mod(b, modulus),
         _ => unreachable!("not a modular opcode"),
     }
@@ -229,7 +340,9 @@ mod tests {
     fn comparisons_and_shifts_against_ruint() {
         let mut seed = 7u64;
         let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             seed >> 11
         };
         for round in 0..4096 {
@@ -237,14 +350,21 @@ mod tests {
             let mut word = || {
                 let keep = next() | 1;
                 U256::from_limbs(std::array::from_fn(|i| {
-                    if (keep >> i) & 1 == 1 { next() << 11 | next() } else { 0 }
+                    if (keep >> i) & 1 == 1 {
+                        next() << 11 | next()
+                    } else {
+                        0
+                    }
                 }))
             };
             let (a, b) = (word(), word());
             let b = if round % 5 == 0 { a } else { b };
             assert_eq!(lt(a, b), a < b);
             assert_eq!(eq(a, b), a == b);
-            assert_eq!(binary(0x12, a, b) == U256::ONE, a.bit(255) & !b.bit(255) || (a.bit(255) == b.bit(255) && a < b));
+            assert_eq!(
+                binary(0x12, a, b) == U256::ONE,
+                a.bit(255) & !b.bit(255) || (a.bit(255) == b.bit(255) && a < b)
+            );
             let random = (next() % 256) as usize;
             for by in [0, 1, 63, 64, 65, 127, 128, 191, 192, 255, 256, 300, random] {
                 let amount = U256::from(by);
@@ -279,6 +399,18 @@ mod tests {
             let number = |w: U256| BigUint::from_bytes_be(&w.to_be_bytes::<32>());
             let (x, y, n) = (number(a), number(b), number(m));
             assert_eq!(number(binary(2, a, b)), (&x * &y) & &mask);
+            for d in [1, 2, 3, u64::MAX, 1 << 63, b.as_limbs()[0] | 1] {
+                let (q, r) = LimbDivisor::new(d).divide(a);
+                assert_eq!(number(q), &x / d);
+                assert_eq!(BigUint::from(r), &x % d);
+            }
+            for modulus in [m, m - U256::ONE, U256::ZERO, U256::from(97)] {
+                let prepared = Modulus::new(modulus);
+                for (lhs, rhs) in [(a, b), (a, a), (a >> 1, b >> 1)] {
+                    assert_eq!(prepared.eval::<8>(lhs, rhs), lhs.add_mod(rhs, modulus));
+                    assert_eq!(prepared.eval::<9>(lhs, rhs), lhs.mul_mod(rhs, modulus));
+                }
+            }
             assert_eq!(number(binary(4, a, b)), &x / &y);
             assert_eq!(number(binary(6, a, b)), &x % &y);
             assert_eq!(number(ternary(8, a, b, m)), (&x + &y) % &n);

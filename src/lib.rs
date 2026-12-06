@@ -4,6 +4,7 @@
 )]
 #![cfg_attr(feature = "nightly-tco", allow(incomplete_features))]
 
+mod hash;
 pub mod precompile;
 pub mod trie;
 pub mod tx;

@@ -19,7 +19,7 @@ serde_json = {version = "1", features = ["raw_value"]}
 
 ark-bn254 = "0.5"
 ark-ec = "0.5"
-ark-ff = "0.5"
+ark-ff = { version = "0.5", features = ["asm"] }
 blst = "0.3"
 c-kzg = "2"
 p256 = { version = "0.13", features = ["ecdsa"] }

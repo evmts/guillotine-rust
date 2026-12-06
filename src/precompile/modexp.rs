@@ -39,6 +39,29 @@ pub(super) fn run(fork: Fork, input: &[u8], gas: u64) -> Output {
     }
     let mut output = vec![0; m];
     if let Some(mod_start) = a.checked_add(e).filter(|&i| i < args.len() && m > 0) {
+        // Small moduli need no heap-backed arithmetic. The exponent and
+        // base are present in full when the modulus begins within the input.
+        if m <= 8 && a <= 8 {
+            let base = args[..a].iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
+            let bytes = &args[mod_start..][..m.min(args.len() - mod_start)];
+            let modulus =
+                bytes.iter().fold(0u64, |v, &b| v << 8 | u64::from(b)) << (8 * (m - bytes.len()));
+            if modulus > 1 {
+                let modulus = u128::from(modulus);
+                let base = u128::from(base) % modulus;
+                let mut result = 1u128;
+                for &byte in args[a..mod_start].iter().skip_while(|b| **b == 0) {
+                    for bit in (0..8).rev() {
+                        result = result * result % modulus;
+                        if byte >> bit & 1 != 0 {
+                            result = result * base % modulus;
+                        }
+                    }
+                }
+                output.copy_from_slice(&(result as u64).to_be_bytes()[8 - m..]);
+            }
+            return Ok((cost as u64, output));
+        }
         let read = |i: usize, n: usize| {
             let bytes = &args[i..i + n.min(args.len() - i)];
             BigUint::from_bytes_be(bytes) << ((n - bytes.len()) * 8)

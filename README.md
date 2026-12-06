@@ -1,5 +1,7 @@
 # Guillotine Rust
 
+**Guillotine Rust passes 100% of the official Ethereum state tests for Frontier through Osaka (66,652/66,652 in EEST v21.0.3).** Its primary purpose is to serve as a cross-language testbed for improving the [official Zig Guillotine EVM](https://github.com/evmts/guillotine). Anyone is welcome to fork it.
+
 Guillotine Rust is an Ethereum Virtual Machine interpreter written in Rust. This crate implements the interpreter, transaction transition, state journal, bytecode analyzer, and Merkle Patricia trie. The precompile registry selects fork-specific implementations backed by cryptographic libraries including `secp256k1`, `k256`, `p256`, `ark-bn254`, `blst`, and `c-kzg`. `secp256k1`, `blst` and `c-kzg` include native cryptographic kernels.
 
 ## Execution
@@ -12,11 +14,11 @@ call  --->  Tier 0: raw bytecode  ------------------------------------------>  T
             local jump proof
 ```
 
-**Tier 0** executes raw bytecode with no analysis. A table maps each opcode to a handler that checks gas and stack for one instruction. A jump target is proven without scanning the contract: the validator steps back over bytes that could be a PUSH covering the target until one position has none in the 32 bytes before it, then decodes forward. A 64-entry inline cache remembers proven targets, and a lazily scanned bitmap is the fallback for adversarial code.
+**Tier 0** executes raw bytecode with no analysis. A table maps each opcode to a handler that checks gas and stack for one instruction. A jump target is proven without scanning the contract: the validator steps back over bytes that could be a PUSH covering the target until one position has none in the 32 bytes before it, then decodes forward. A 64-entry cache remembers proven targets, and a lazily scanned bitmap is the fallback for adversarial code.
 
 **Tier 1** runs a schedule built in one pass: a contiguous stream of 8-byte words holding a handler, then an operand where one is needed. A block header charges the static gas of a straight-line region and proves its stack bounds once. Static jumps hold the displacement to their target header. The analyzer fuses `PUSH` with arithmetic, comparison, shift, memory and jump opcodes, compare-and-branch sequences, the 160-bit address mask, `SWAP1 POP`, and runs of `POP`. Instructions that observe gas sit between blocks and see exact gas.
 
-**Promotion** is adaptive. A contract is analyzed after `2 + len/128` entries, or when one frame takes `32 + len` jumps in Tier 0, in which case the running frame switches tiers at the jump target. `CodeCache::with_tiering(Tiering::Eager)` analyzes on the second entry instead, for a node whose code cache is hot.
+**Promotion** is adaptive. A third visit to the same jump destination can switch a running cold frame into Tier 1. For contracts larger than 512 bytes the compiler starts from proven destinations, decodes bounded regions and resolves jumps between them. An edge outside compiled code returns to Tier 0 for validation. Small contracts can use a single schedule. `Tiering::Eager` builds a full schedule on the second entry for warm execution.
 
 **Dispatch** is threaded in both builds. With `--features nightly-tco`, handlers use the `rust-preserve-none` calling convention and `become`, and carry the cursor, stack pointer, gas and the four limbs of the top stack word in registers. [Rust calling convention documentation](https://doc.rust-lang.org/nightly/unstable-book/language-features/rust-preserve-none-cc.html) On stable, handlers end in a sibling call that optimized builds compile to a jump, and keep the top word in its stack slot. A native stack guard unwinds and re-enters if a build does not make that jump, so stack use is bounded in every build.
 
@@ -32,14 +34,7 @@ The pinned EEST v21.0.3 archive contains **66,652 state-test vectors through Osa
 
 Cloudflare verified all 66,652 cases on stable and nightly Rust with three executions per vector: Tier 0 with adaptive promotion, Tier 1 from a retained cache, and a fresh cache that switches tiers at the first taken jump. Both builds matched Zig on success, gas, and output for **45/45 workloads in each mode**.
 
-| Rust time / Zig time, geometric mean of 45 workloads | Before (`6148047`) | After |
-|---|---:|---:|
-| Stable, cold | 3.59× | 1.48× |
-| Stable, warm | 2.87× | 1.49× |
-| Nightly `nightly-tco`, cold | 3.93× | 1.21× |
-| Nightly `nightly-tco`, warm | 2.37× | 1.26× |
-
-Each sample starts from the same account and storage state. Cold samples start from an empty code cache. Warm samples retain it. [BENCHMARKS.md](BENCHMARKS.md) has per-workload timings, compiler and fixture identities, and full parity results. [PERF_REVIEW.md](PERF_REVIEW.md) explains where the time went and what is still slow.
+The [benchmark report](BENCHMARKS.md) records the 214-workload fleet score, the separate 45-workload parity run and the Cloudflare job IDs. Each sample starts from the same account and storage state. Cold samples start with an empty code cache. Warm samples retain the cache.
 
 The wrapper restores the toolchains and dependencies inside the container. Release builds use native CPU tuning, fat LTO, and one codegen unit.
 
@@ -61,6 +56,17 @@ Use `--filter <substring>` to select EEST paths, cases, or forks. `--verify-tier
 ```sh
 NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh \
   'cargo run --release --locked --bin guillotine-rust-bench -- --workload /tmp/workloads/counter.json --engine guillotine-rust --mode warm --warmup 2 --min-samples 9 --max-samples 75 --target-ms 150'
+```
+
+## Canonical tracing
+
+Pass `--trace -` to print one NDJSON record before each EVM opcode, followed by a transaction summary. The step counter follows execution through child calls and reverts. Stack words are listed bottom to top. Dynamic instructions with no statically available charge report a gas cost of zero.
+
+Pass `--trace-profile - --mode cold` or `--trace-profile - --mode warm` for one JSON profile. The CLI measures wall time in the ordinary interpreter. Separate replays count actual dispatches and fusions, then individual EVM opcodes and trigrams. Both flags accept a file path in place of `-`.
+
+```sh
+NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh \
+  'cargo run --release --locked --bin guillotine-rust-bench -- --workload /tmp/workloads/counter.json --trace -'
 ```
 
 MIT licensed.

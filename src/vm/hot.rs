@@ -87,19 +87,29 @@ impl M {
         CONT
     }
     #[inline(always)]
-    unsafe fn jump_dynamic(&mut self, f: &Frame<'_>, target: U256) -> u32 {
+    unsafe fn jump_dynamic(&mut self, f: &mut Frame<'_>, target: U256) -> u32 {
         let [pc, a, b, c] = *target.as_limbs();
-        if a | b | c != 0 || pc >= f.jump_len as u64 {
+        if a | b | c != 0 || pc > u32::MAX as u64 {
             return FAIL;
         }
-        unsafe {
-            let ip = *f.jump_table.add(pc as usize);
-            if ip == u32::MAX {
-                return FAIL;
+        let offset = (pc as usize).wrapping_sub(f.jump_base);
+        if offset < f.jump_len {
+            let ip = unsafe { *f.jump_table.add(offset) };
+            if ip != u32::MAX {
+                self.ip = unsafe { f.items.add(ip as usize) };
+                return CONT;
             }
-            self.ip = f.items.add(ip as usize);
         }
-        CONT
+        if f.schedule.as_ref().unwrap().partial {
+            if f.relink(pc as usize) {
+                self.ip = unsafe { f.items.add(f.ip as usize) };
+                return CONT;
+            }
+            if f.valid_jump(pc as usize) {
+                return unsafe { leave_at(self, f, pc as usize) };
+            }
+        }
+        FAIL
     }
 }
 
@@ -168,6 +178,11 @@ unsafe fn hdr(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
 /// Run one instruction in the general interpreter with the frame in sync.
 #[inline(always)]
 unsafe fn step(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
+    unsafe { step_mode::<0>(m, f, vm) }
+}
+
+#[inline(always)]
+unsafe fn step_mode<const MODE: u8>(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
     unsafe {
         let pc = m.arg() as usize;
         m.advance(K::Step);
@@ -177,7 +192,7 @@ unsafe fn step(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
         f.gas = m.gas;
         f.pc = pc;
         f.ip = m.ip.offset_from(f.items) as u32;
-        match f.step_one(vm) {
+        match f.step::<false, MODE>(vm) {
             Err(()) => FAIL,
             Ok(Some(exit)) => {
                 f.pending = Some(exit);
@@ -191,6 +206,32 @@ unsafe fn step(m: &mut M, f: &mut Frame<'_>, vm: &mut Vm<'_>) -> u32 {
             }
         }
     }
+}
+
+#[inline(always)]
+unsafe fn leave_at(m: &mut M, f: &mut Frame<'_>, pc: usize) -> u32 {
+    unsafe {
+        m.sp.write(m.t);
+        let height = m.height(f);
+        f.stack.set_len(height);
+    }
+    f.pc = pc;
+    f.gas = m.gas;
+    f.pending = Some(Exit::ContinueCold);
+    DONE
+}
+
+#[inline(always)]
+unsafe fn leave<const JUMP: bool>(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    let pc = unsafe { m.arg() } as usize;
+    if f.relink(pc) {
+        m.ip = unsafe { f.items.add(f.ip as usize) };
+        return CONT;
+    }
+    if JUMP && !f.valid_jump(pc) {
+        return FAIL;
+    }
+    unsafe { leave_at(m, f, pc) }
 }
 
 #[inline(always)]
@@ -360,6 +401,195 @@ unsafe fn mask160(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
 }
 
 #[inline(always)]
+unsafe fn peek(m: &M, below: usize) -> U256 {
+    if below == 0 {
+        m.t
+    } else {
+        unsafe { load(m.sp.sub(below)) }
+    }
+}
+
+#[inline(always)]
+unsafe fn const_mod<const OP: u8, const DUP: bool>(
+    m: &mut M,
+    f: &mut Frame<'_>,
+    _: &mut Vm<'_>,
+) -> u32 {
+    unsafe {
+        let modulus = &f.schedule.as_ref().unwrap().moduli[m.arg() as usize];
+        if DUP {
+            let depths = m.word() as u16;
+            let a = (depths & 255) as usize;
+            let b = (depths >> 8) as usize;
+            let first = if a == 0 {
+                modulus.value
+            } else {
+                peek(m, a - 1)
+            };
+            let second = match b {
+                0 => first,
+                1 => modulus.value,
+                _ => peek(m, b - 2),
+            };
+            m.push(modulus.eval::<OP>(second, first));
+        } else {
+            let second = load(m.sp.sub(1));
+            m.sp = m.sp.sub(1);
+            m.t = modulus.eval::<OP>(second, m.t);
+        }
+        m.advance(K::ConstDupAddMod)
+    }
+}
+
+#[inline(always)]
+unsafe fn countdown(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let args = m.word() as u16;
+        let counter = m.sp.sub((args & 255) as usize);
+        let next = load(counter).wrapping_sub(U256::from(args >> 8));
+        counter.write(next);
+        if !is_zero(next) {
+            m.jump_static()
+        } else {
+            m.advance(K::Countdown)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn wide_binary<const OP: u8>(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        m.t = binary(OP, *f.immediates.add(m.arg() as usize), m.t);
+        m.advance(K::WideAdd)
+    }
+}
+
+#[inline(always)]
+unsafe fn dup_shift_xor(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let arg = m.arg();
+        let shift = U256::from(arg & 255);
+        m.t ^= if arg >> 8 == 0x1b {
+            crate::word::shl(m.t, shift)
+        } else {
+            crate::word::shr(m.t, shift)
+        };
+        m.advance(K::DupShiftXor)
+    }
+}
+
+#[inline(always)]
+unsafe fn msize(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        m.push(U256::from(f.memory.len()));
+        m.advance(K::Msize)
+    }
+}
+
+/// GAS is dispatched between metered blocks.
+#[inline(always)]
+unsafe fn gas_left(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        if m.gas < 2 || m.height(f) == 1024 {
+            return FAIL;
+        }
+        m.gas -= 2;
+        m.push(U256::from(m.gas));
+        m.advance(K::Gas)
+    }
+}
+
+/// The block header (or raw opcode guard) has charged the 30 static gas.
+#[inline(always)]
+unsafe fn hash_op(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let size = load(m.sp.sub(1));
+        m.sp = m.sp.sub(1);
+        m.t = if is_zero(size) {
+            crate::hash::EMPTY
+        } else {
+            let Ok(n) = usize::try_from(size) else {
+                return FAIL;
+            };
+            let Some(gas) = m.gas.checked_sub(6 * words(n)) else {
+                return FAIL;
+            };
+            m.gas = gas;
+            let Some(ptr) = region(m, f, m.t, n) else {
+                return FAIL;
+            };
+            crate::hash::memory_hash(std::slice::from_raw_parts(ptr, n))
+        };
+        m.advance(K::Hash)
+    }
+}
+
+#[inline(always)]
+unsafe fn load_sar(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let Some(p) = region(m, f, m.t, 32) else {
+            return FAIL;
+        };
+        let shift = m.arg();
+        m.t = if shift >= 192 {
+            let high = i64::from_be_bytes(p.cast::<[u8; 8]>().read_unaligned()) >> (shift - 192);
+            let sign = (high >> 63) as u64;
+            U256::from_limbs([high as u64, sign, sign, sign])
+        } else {
+            binary(0x1d, U256::from(shift), load_be(p))
+        };
+        m.advance(K::LoadSar)
+    }
+}
+
+#[inline(always)]
+unsafe fn dup_add_load(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let offset = m.t.wrapping_add(peek(m, m.arg() as usize));
+        let Some(p) = region(m, f, offset, 32) else {
+            return FAIL;
+        };
+        m.t = load_be(p);
+        m.advance(K::DupAddLoad)
+    }
+}
+
+#[inline(always)]
+unsafe fn dup_swap_binary<const OP: u8>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let second = m.sp.sub(1);
+        let value = load(second);
+        second.write(m.t);
+        m.t = binary(OP, value, m.t);
+        m.advance(K::DupSwapAdd)
+    }
+}
+
+#[inline(always)]
+unsafe fn const_div(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let divisor = &f.schedule.as_ref().unwrap().divisors[m.arg() as usize];
+        m.t = divisor.divide(m.t).0;
+        m.advance(K::ConstDiv)
+    }
+}
+
+#[inline(always)]
+unsafe fn dup_compare_jump<const OP: u8>(m: &mut M, _: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
+    unsafe {
+        let depths = m.word() as u16;
+        let first = peek(m, (depths & 255) as usize);
+        let n = (depths >> 8) as usize;
+        let second = if n == 0 { first } else { peek(m, n - 1) };
+        if !is_zero(binary(OP, second, first)) {
+            m.jump_static()
+        } else {
+            m.advance(K::DupLtJump)
+        }
+    }
+}
+
+#[inline(always)]
 unsafe fn mload(m: &mut M, f: &mut Frame<'_>, _: &mut Vm<'_>) -> u32 {
     unsafe {
         let offset = m.t;
@@ -518,6 +748,8 @@ macro_rules! operations {
     ($dispatcher:ident, $($context:tt)*) => {
         $dispatcher! {
             $($context)*;
+            Leave => leave::<false>,
+            Land => leave::<true>,
             Hdr => hdr,
             Step => step,
             Jump => jump,
@@ -602,6 +834,28 @@ macro_rules! operations {
             PushGt => push_binary::<0x11>,
             PushEq => push_binary::<0x14>,
             Mask160 => mask160,
+            ConstDupAddMod => const_mod::<8, true>,
+            ConstDupMulMod => const_mod::<9, true>,
+            ConstSwapAddMod => const_mod::<8, false>,
+            ConstSwapMulMod => const_mod::<9, false>,
+            Hash => hash_op,
+            Msize => msize,
+            Gas => gas_left,
+            Countdown => countdown,
+            WideAdd => wide_binary::<1>,
+            WideAnd => wide_binary::<0x16>,
+            WideOr => wide_binary::<0x17>,
+            WideXor => wide_binary::<0x18>,
+            PushXor => push_binary::<0x18>,
+            DupShiftXor => dup_shift_xor,
+            LoadSar => load_sar,
+            DupAddLoad => dup_add_load,
+            DupSwapAdd => dup_swap_binary::<1>,
+            DupSwapMul => dup_swap_binary::<2>,
+            ConstDiv => const_div,
+            DupLtJump => dup_compare_jump::<0x10>,
+            DupGtJump => dup_compare_jump::<0x11>,
+            DupEqJump => dup_compare_jump::<0x14>,
             Mload => mload,
             Mstore => mstore,
             Mstore8 => mstore8,
@@ -630,7 +884,11 @@ macro_rules! cold {
                 None => panic!("opcode has no fixed shape"),
             };
             const NEED: usize = SHAPE.0 as usize;
-            const GROW: usize = if SHAPE.1 > SHAPE.0 { (SHAPE.1 - SHAPE.0) as usize } else { 0 };
+            const GROW: usize = if SHAPE.1 > SHAPE.0 {
+                (SHAPE.1 - SHAPE.0) as usize
+            } else {
+                0
+            };
             // SAFETY: the checks below establish what the operation assumes.
             unsafe {
                 let height = m.height(f);
@@ -655,6 +913,8 @@ macro_rules! cold_operations {
     ($dispatcher:ident, $($context:tt)*) => {
         $dispatcher! {
             $($context)*;
+            Hash => cold!(0x20, hash_op),
+            Msize => cold!(0x59, msize),
             General => cold_general,
             Yield => cold_yield,
             Jump => cold_jump,
@@ -835,18 +1095,75 @@ fn cold_table(fork: Fork) -> *const Handler {
     use dispatcher::cold as c;
     static TABLES: std::sync::OnceLock<Vec<[Handler; 256]>> = std::sync::OnceLock::new();
     const PUSH: [Handler; 33] = [
-        c::Push0, c::Push1, c::Push2, c::Push3, c::Push4, c::Push5, c::Push6, c::Push7, c::Push8,
-        c::Push9, c::Push10, c::Push11, c::Push12, c::Push13, c::Push14, c::Push15, c::Push16,
-        c::Push17, c::Push18, c::Push19, c::Push20, c::Push21, c::Push22, c::Push23, c::Push24,
-        c::Push25, c::Push26, c::Push27, c::Push28, c::Push29, c::Push30, c::Push31, c::Push32,
+        c::Push0,
+        c::Push1,
+        c::Push2,
+        c::Push3,
+        c::Push4,
+        c::Push5,
+        c::Push6,
+        c::Push7,
+        c::Push8,
+        c::Push9,
+        c::Push10,
+        c::Push11,
+        c::Push12,
+        c::Push13,
+        c::Push14,
+        c::Push15,
+        c::Push16,
+        c::Push17,
+        c::Push18,
+        c::Push19,
+        c::Push20,
+        c::Push21,
+        c::Push22,
+        c::Push23,
+        c::Push24,
+        c::Push25,
+        c::Push26,
+        c::Push27,
+        c::Push28,
+        c::Push29,
+        c::Push30,
+        c::Push31,
+        c::Push32,
     ];
     const DUP: [Handler; 16] = [
-        c::Dup1, c::Dup2, c::Dup3, c::Dup4, c::Dup5, c::Dup6, c::Dup7, c::Dup8, c::Dup9, c::Dup10,
-        c::Dup11, c::Dup12, c::Dup13, c::Dup14, c::Dup15, c::Dup16,
+        c::Dup1,
+        c::Dup2,
+        c::Dup3,
+        c::Dup4,
+        c::Dup5,
+        c::Dup6,
+        c::Dup7,
+        c::Dup8,
+        c::Dup9,
+        c::Dup10,
+        c::Dup11,
+        c::Dup12,
+        c::Dup13,
+        c::Dup14,
+        c::Dup15,
+        c::Dup16,
     ];
     const SWAP: [Handler; 16] = [
-        c::Swap1, c::Swap2, c::Swap3, c::Swap4, c::Swap5, c::Swap6, c::Swap7, c::Swap8, c::Swap9,
-        c::Swap10, c::Swap11, c::Swap12, c::Swap13, c::Swap14, c::Swap15, c::Swap16,
+        c::Swap1,
+        c::Swap2,
+        c::Swap3,
+        c::Swap4,
+        c::Swap5,
+        c::Swap6,
+        c::Swap7,
+        c::Swap8,
+        c::Swap9,
+        c::Swap10,
+        c::Swap11,
+        c::Swap12,
+        c::Swap13,
+        c::Swap14,
+        c::Swap15,
+        c::Swap16,
     ];
     let tables = TABLES.get_or_init(|| {
         FORKS
@@ -861,6 +1178,8 @@ fn cold_table(fork: Fork) -> *const Handler {
                         return c::General;
                     }
                     match op {
+                        0x20 => c::Hash,
+                        0x59 => c::Msize,
                         0x01 => c::Add,
                         0x02 => c::Mul,
                         0x03 => c::Sub,
@@ -1011,12 +1330,11 @@ unsafe fn cold_land(m: &mut M, f: &mut Frame<'_>, target: U256) -> u32 {
         return FAIL;
     }
     let pc = pc as usize;
-    if !f.jumps.validate(f.code_bytes(), pc) {
+    if !f.valid_jump(pc) {
         return FAIL;
     }
     m.ip = f.code_start.wrapping_add(pc).cast();
-    f.patience = f.patience.wrapping_sub(1);
-    if f.patience == 0 {
+    if f.jumps.as_deref_mut().unwrap().arrive(pc, &mut f.patience) {
         unsafe { cold_sync(m, f) };
         return PROMOTE;
     }
@@ -1141,6 +1459,62 @@ pub(super) fn run_cold(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Option<E
             PROMOTE => return Ok(None),
             YIELD => continue,
             _ => return Err(()),
+        }
+    }
+}
+
+/// Execute the identical scheduled operation bodies one dispatch at a time.
+/// Source spans exist only in schedules built for this replay.
+pub(super) fn profile(f: &mut Frame<'_>, vm: &mut Vm<'_>) -> EvmResult<Exit> {
+    macro_rules! run_kind {
+        ($m:ident, $kind:ident; $($k:ident => $op:expr,)*) => {
+            match $kind { $(K::$k => $op(&mut $m, f, vm),)* }
+        }
+    }
+    unsafe {
+        let sp = f.stack.base().add(f.stack.len()).sub(1);
+        let mut machine = M {
+            ip: f.items.add(f.ip as usize),
+            sp,
+            t: load(sp),
+            gas: f.gas,
+        };
+        loop {
+            let ip = machine.ip.offset_from(f.items) as usize;
+            let kind = f.schedule.as_ref().unwrap().kinds[ip];
+            if kind == K::Land
+                && !f
+                    .links
+                    .as_deref()
+                    .is_some_and(|l| l.contains_key(&(machine.arg() as usize)))
+                && f.needs_proof(machine.arg() as usize)
+            {
+                vm.cache.recorder().proof();
+            }
+            if matches!(kind, K::Jump | K::JumpI)
+                && (kind == K::Jump || !is_zero(load(machine.sp.sub(1))))
+            {
+                if let Ok(pc) = usize::try_from(machine.t) {
+                    if f.schedule.as_ref().unwrap().target(pc).is_none()
+                        && f.schedule.as_ref().unwrap().partial
+                        && !f.links.as_deref().is_some_and(|l| l.contains_key(&pc))
+                        && f.needs_proof(pc)
+                    {
+                        vm.cache.recorder().proof();
+                    }
+                }
+            }
+            vm.cache.recorder().scheduled(kind);
+            let result = if kind == K::Step {
+                step_mode::<2>(&mut machine, f, vm)
+            } else {
+                operations!(run_kind, machine, kind)
+            };
+            match result {
+                CONT => (),
+                DONE => return Ok(f.pending.take().expect("profiled frame exit")),
+                _ => return Err(()),
+            }
         }
     }
 }

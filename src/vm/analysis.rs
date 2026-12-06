@@ -26,7 +26,13 @@ pub enum Tiering {
 impl Tiering {
     fn entries(self, len: usize) -> u32 {
         match self {
-            Self::Adaptive => 2 + (len / 128) as u32,
+            Self::Adaptive => {
+                if len > REGION_BYTES {
+                    3
+                } else {
+                    2 + (len / 128) as u32
+                }
+            }
             Self::Eager => 2,
             Self::FirstJump => u32::MAX,
         }
@@ -35,6 +41,7 @@ impl Tiering {
     pub(super) fn jumps(self, len: usize) -> u32 {
         match self {
             Self::FirstJump => 1,
+            Self::Adaptive => REGION_VISITS,
             // Tier 1 saves a few nanoseconds per jump over Tier 0 and
             // analysis costs a few per code byte, so a frame breaks even
             // after about one taken jump per byte.
@@ -45,8 +52,12 @@ impl Tiering {
 
 #[derive(Default)]
 pub struct CodeCache {
-    entries: HashMap<Address, Entry>,
-    pub(super) frames: Vec<(Stack, Vec<u8>)>,
+    entries: HashMap<Address, Box<Entry>>,
+    // A suspended frame may still refer to an evicted code image.
+    pub(super) retired: Vec<Box<Entry>>,
+    diagnostic: Option<Box<trace::Recorder>>,
+    pub(super) stack: Option<Stack>,
+    pub(super) memories: Vec<(Vec<u8>, Option<Box<ColdJumps>>)>,
     pub(super) tiering: Tiering,
     /// Journal and slot table storage kept between transactions.
     pub(super) scratch: Option<Scratch>,
@@ -57,14 +68,52 @@ pub(super) struct Scratch {
     pub slots: super::slots::SlotTable,
     pub touched: alloy_primitives::map::HashSet<Address>,
 }
-struct Entry {
+pub(super) struct Entry {
     raw: Bytes,
     fork: Fork,
     entered: u32,
     schedule: Option<Arc<Schedule>>,
+    regions: Vec<Arc<Schedule>>,
+}
+
+impl Entry {
+    fn buffer(&self) -> Buffer<'static> {
+        // The boxed entry and its immutable bytes survive until drive returns.
+        Buffer::Cached(self.raw.as_ptr(), self.raw.len())
+    }
+}
+
+pub(super) enum Plan {
+    Cached(std::ptr::NonNull<Schedule>),
+    Owned(Arc<Schedule>),
+}
+impl Plan {
+    fn cached(plan: &Schedule) -> Self {
+        Self::Cached(std::ptr::NonNull::from(plan))
+    }
+}
+impl std::ops::Deref for Plan {
+    type Target = Schedule;
+    fn deref(&self) -> &Schedule {
+        match self {
+            // Each schedule is immutable and separately allocated. Replacements
+            // move to regions or retired; only the outer drive releases them.
+            Self::Cached(ptr) => unsafe { ptr.as_ref() },
+            Self::Owned(plan) => plan,
+        }
+    }
 }
 
 impl CodeCache {
+    pub fn diagnostic(tiering: Tiering, recorder: trace::Recorder) -> Self {
+        Self {
+            diagnostic: Some(Box::new(recorder)),
+            ..Self::with_tiering(tiering)
+        }
+    }
+    pub fn recorder(&mut self) -> &mut trace::Recorder {
+        self.diagnostic.as_deref_mut().expect("diagnostic cache")
+    }
     pub fn with_tiering(tiering: Tiering) -> Self {
         Self {
             tiering,
@@ -75,50 +124,109 @@ impl CodeCache {
         self.tiering = tiering;
     }
 
-    pub(super) fn enter(
+    pub(super) fn enter<const MODE: u8>(
         &mut self,
         at: Address,
         raw: &Bytes,
         fork: Fork,
-    ) -> (Bytes, Option<Arc<Schedule>>) {
+    ) -> (Buffer<'static>, Option<Plan>) {
+        if MODE == 1 || MODE == 3 {
+            return (Buffer::Shared(raw.clone()), None);
+        }
         if let Some(e) = self.entries.get_mut(&at) {
             if e.fork == fork
                 && raw.len() == e.raw.len()
                 && (raw.as_ptr() == e.raw.as_ptr() || raw == &e.raw)
             {
-                if e.schedule.is_none() {
-                    e.entered += 1;
-                    if e.entered >= self.tiering.entries(raw.len()) {
-                        e.schedule = Some(Arc::new(Schedule::new(raw, fork)));
+                if e.schedule.as_ref().is_none_or(|plan| {
+                    (self.tiering == Tiering::Eager && plan.partial)
+                        || (MODE == 2 && plan.kinds.is_empty())
+                }) {
+                    e.entered = e.entered.saturating_add(1);
+                    if e.entered >= self.tiering.entries(raw.len())
+                        || (MODE == 2 && e.schedule.is_some())
+                    {
+                        if MODE == 2 {
+                            self.diagnostic.as_deref_mut().unwrap().promotion();
+                        }
+                        if let Some(previous) = e.schedule.take() {
+                            e.regions.push(previous);
+                        }
+                        e.schedule = Some(Arc::new(Schedule::build::<MODE>(
+                            raw,
+                            fork,
+                            0,
+                            self.tiering == Tiering::Adaptive && raw.len() > REGION_BYTES,
+                            None,
+                            &mut self.diagnostic,
+                        )));
                     }
                 }
-                return (e.raw.clone(), e.schedule.clone());
+                return (e.buffer(), e.schedule.as_deref().map(Plan::cached));
             }
         }
-        self.entries.insert(
-            at,
-            Entry {
-                raw: raw.clone(),
-                fork,
-                entered: 1,
-                schedule: None,
-            },
-        );
-        (raw.clone(), None)
+        let entry = Box::new(Entry {
+            raw: raw.clone(),
+            fork,
+            entered: 1,
+            schedule: None,
+            regions: Vec::new(),
+        });
+        let buffer = entry.buffer();
+        if let Some(previous) = self.entries.insert(at, entry) {
+            self.retired.push(previous);
+        }
+        (buffer, None)
     }
 
     /// Analyze code that became hot inside a running frame. The schedule is
     /// published only while the cache still holds the same code.
-    pub(super) fn promote(&mut self, at: Option<Address>, code: &[u8], fork: Fork) -> Arc<Schedule> {
+    pub(super) fn promote<const MODE: u8>(
+        &mut self,
+        at: Option<Address>,
+        code: &[u8],
+        fork: Fork,
+        pc: usize,
+        recent: &ColdJumps,
+    ) -> Plan {
+        let partial = code.len() > REGION_BYTES && self.tiering != Tiering::Eager;
         if let Some(e) = at.and_then(|at| self.entries.get_mut(&at)) {
             if e.fork == fork && e.raw.as_ptr() == code.as_ptr() && e.raw.len() == code.len() {
-                return e
+                if let Some(plan) = e
                     .schedule
-                    .get_or_insert_with(|| Arc::new(Schedule::new(code, fork)))
-                    .clone();
+                    .iter()
+                    .chain(&e.regions)
+                    .find(|s| (MODE != 2 || !s.kinds.is_empty()) && s.target(pc).is_some())
+                {
+                    return Plan::cached(plan);
+                }
+                let plan = Arc::new(Schedule::build::<MODE>(
+                    code,
+                    fork,
+                    if partial { pc } else { 0 },
+                    partial,
+                    Some(recent),
+                    &mut self.diagnostic,
+                ));
+                let handle = Plan::cached(&plan);
+                if partial {
+                    e.regions.push(plan);
+                } else {
+                    if let Some(previous) = e.schedule.replace(plan) {
+                        e.regions.push(previous);
+                    }
+                }
+                return handle;
             }
         }
-        Arc::new(Schedule::new(code, fork))
+        Plan::Owned(Arc::new(Schedule::build::<MODE>(
+            code,
+            fork,
+            if partial { pc } else { 0 },
+            partial,
+            Some(recent),
+            &mut self.diagnostic,
+        )))
     }
 }
 
@@ -159,6 +267,7 @@ impl JumpMap {
 pub(super) struct ColdJumps {
     /// Direct-mapped cache of proven destinations, stored as `pc + 1`.
     seen: [u32; SEEN],
+    visits: [u8; SEEN],
     map: Option<Box<JumpMap>>,
 }
 const SEEN: usize = 64;
@@ -168,12 +277,34 @@ impl Default for ColdJumps {
     fn default() -> Self {
         Self {
             seen: [0; SEEN],
+            visits: [0; SEEN],
             map: None,
         }
     }
 }
 
 impl ColdJumps {
+    #[inline(always)]
+    pub fn arrive(&mut self, pc: usize, patience: &mut u32) -> bool {
+        if *patience == u32::MAX {
+            return false;
+        }
+        if *patience == REGION_VISITS {
+            let line = ((pc as u32).wrapping_mul(0x9e37_79b1) >> 26) as usize;
+            self.visits[line] = self.visits[line].saturating_add(1);
+            if self.visits[line] < 3 {
+                return false;
+            }
+            *patience = 0;
+        } else {
+            *patience = patience.wrapping_sub(1);
+        }
+        *patience == 0
+    }
+    pub fn needs_proof(&self, code: &[u8], pc: usize) -> bool {
+        let line = ((pc as u32).wrapping_mul(0x9e37_79b1) >> 26) as usize;
+        code.get(pc) == Some(&0x5b) && self.seen[line] != pc as u32 + 1
+    }
     #[inline]
     pub fn validate(&mut self, code: &[u8], pc: usize) -> bool {
         if code.get(pc) != Some(&0x5b) {
@@ -187,6 +318,7 @@ impl ColdJumps {
         let valid = self.prove(code, pc);
         if valid {
             self.seen[line] = key;
+            self.visits[line] = 0;
         }
         valid
     }
@@ -211,26 +343,44 @@ impl ColdJumps {
 /// A position at or before `pc` that provably starts an instruction.
 fn instruction_start(code: &[u8], pc: usize) -> Option<usize> {
     let mut at = pc;
-    let mut steps = 0;
-    'search: while at > 0 {
-        let low = at.saturating_sub(32);
-        let mut p = at;
-        while p > low {
-            p -= 1;
-            let op = code[p];
-            // PUSHn at p covers bytes p+1..=p+n.
-            if (0x60..=0x7f).contains(&op) && usize::from(op - 0x5f) >= at - p {
-                steps += 1;
-                if steps > BACKSTEPS {
-                    return None;
-                }
-                at = p;
-                continue 'search;
-            }
+    for _ in 0..=BACKSTEPS {
+        let back = cover_backstep(code, at);
+        if back == 0 {
+            return Some(at);
         }
-        break;
+        at -= back;
     }
-    Some(at)
+    None
+}
+
+#[inline(always)]
+fn cover_backstep(code: &[u8], at: usize) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if at >= 32 {
+        use std::arch::x86_64::*;
+        const LIMIT: [i8; 32] = [
+            126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 110,
+            109, 108, 107, 106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95,
+        ];
+        // Signed comparison also rejects all instruction bytes above PUSH32.
+        // SAFETY: at <= code.len() and the load starts 32 bytes before at.
+        let mask = unsafe {
+            let window = _mm256_loadu_si256(code.as_ptr().add(at - 32).cast());
+            let limit = _mm256_loadu_si256(LIMIT.as_ptr().cast());
+            _mm256_movemask_epi8(_mm256_cmpgt_epi8(window, limit)) as u32
+        };
+        return if mask == 0 {
+            0
+        } else {
+            mask.leading_zeros() as usize + 1
+        };
+    }
+    for distance in 1..=at.min(32) {
+        if (0x5f + distance as u8..=0x7f).contains(&code[at - distance]) {
+            return distance;
+        }
+    }
+    0
 }
 
 pub(super) fn push_len(op: u8) -> usize {
@@ -263,7 +413,7 @@ pub(super) fn immediate(code: &[u8], pc: usize, len: usize) -> U256 {
 // DUP and SWAP members are produced by offset from the first of their family.
 #[allow(dead_code)]
 pub(super) enum K {
-    Hdr, Step, Jump, JumpI, JumpS, JumpIS, IszeroJumpI, LtJumpI, GtJumpI, EqJumpI,
+    Leave, Land, Hdr, Step, Jump, JumpI, JumpS, JumpIS, IszeroJumpI, LtJumpI, GtJumpI, EqJumpI,
     PushS, PushW, Pop, PopN, Nip,
     Dup1, Dup2, Dup3, Dup4, Dup5, Dup6, Dup7, Dup8,
     Dup9, Dup10, Dup11, Dup12, Dup13, Dup14, Dup15, Dup16,
@@ -273,6 +423,9 @@ pub(super) enum K {
     Lt, Gt, Slt, Sgt, Eq, IsZero, And, Or, Xor, Not, Byte, Shl, Shr, Sar, Clz,
     PushAdd, PushSub, PushMul, PushDiv, PushAnd, PushOr, PushShl, PushShr,
     PushLt, PushGt, PushEq, Mask160,
+    ConstDupAddMod, ConstDupMulMod, ConstSwapAddMod, ConstSwapMulMod,
+    Hash, Msize, Gas, Countdown, PushXor, WideAdd, WideAnd, WideOr, WideXor, DupShiftXor,
+    LoadSar, DupAddLoad, DupSwapMul, DupSwapAdd, ConstDiv, DupLtJump, DupGtJump, DupEqJump,
     Mload, Mstore, Mstore8, PushMload, PushMstore,
     CallDataLoad, CallDataSize, CallValue, Caller, Address,
     Sload, Sstore, Tload, Tstore,
@@ -285,6 +438,19 @@ impl K {
         matches!(
             self,
             K::Hdr
+                | K::Leave
+                | K::Land
+                | K::Countdown
+                | K::PushXor
+                | K::ConstDupAddMod
+                | K::ConstDupMulMod
+                | K::ConstSwapAddMod
+                | K::ConstSwapMulMod
+                | K::WideAdd
+                | K::WideAnd
+                | K::WideOr
+                | K::WideXor
+                | K::DupShiftXor
                 | K::Step
                 | K::JumpS
                 | K::JumpIS
@@ -308,6 +474,12 @@ impl K {
                 | K::PushEq
                 | K::PushMload
                 | K::PushMstore
+                | K::LoadSar
+                | K::DupAddLoad
+                | K::ConstDiv
+                | K::DupLtJump
+                | K::DupGtJump
+                | K::DupEqJump
         )
     }
     fn offset(self, by: u8) -> K {
@@ -326,11 +498,22 @@ pub(super) union Word {
 }
 const _: () = assert!(std::mem::size_of::<Word>() == 8);
 
+// Sentinel for a frame using per-destination heat instead of a jump budget.
+pub(super) const REGION_VISITS: u32 = u32::MAX - 1;
+pub(super) const REGION_BYTES: usize = 512;
+
 pub(super) struct Schedule {
+    pub literal: Option<super::literal::LiteralExit>,
+    pub base: usize,
+    pub kinds: Vec<K>,
+    pub partial: bool,
+    pub destinations: Vec<u32>,
     pub items: Vec<Word>,
     /// Stream index of the header at each JUMPDEST, or u32::MAX.
     pub jump_ip: Vec<u32>,
     pub immediates: Vec<U256>,
+    pub moduli: Vec<crate::word::Modulus>,
+    pub divisors: Vec<crate::word::LimbDivisor>,
 }
 
 /// Stack items consumed and produced, and static gas, for opcodes whose cost
@@ -342,6 +525,8 @@ pub(super) const fn shape(op: u8) -> Option<(i32, i32, u64)> {
         0x08 | 0x09 => (3, 1, 8),
         0x15 | 0x19 => (1, 1, 3),
         0x1e => (1, 1, 5),
+        0x20 => (2, 1, 30),
+        0x59 => (0, 1, 2),
         0x30 | 0x33 | 0x34 | 0x36 => (0, 1, 2),
         0x35 => (1, 1, 3),
         0x50 => (1, 0, 2),
@@ -418,6 +603,8 @@ fn resumes(op: u8, f: Fork) -> bool {
 
 fn plain(op: u8) -> K {
     match op {
+        0x20 => K::Hash,
+        0x59 => K::Msize,
         0x01 => K::Add,
         0x02 => K::Mul,
         0x03 => K::Sub,
@@ -473,6 +660,7 @@ fn push_fused(op: u8) -> Option<K> {
         0x14 => K::PushEq,
         0x16 => K::PushAnd,
         0x17 => K::PushOr,
+        0x18 => K::PushXor,
         0x1b => K::PushShl,
         0x1c => K::PushShr,
         0x51 => K::PushMload,
@@ -483,7 +671,8 @@ fn push_fused(op: u8) -> Option<K> {
 
 const MASK160: U256 = U256::from_limbs([u64::MAX, u64::MAX, u32::MAX as u64, 0]);
 
-struct Builder {
+struct Builder<const PROFILE: bool> {
+    kinds: Vec<K>,
     items: Vec<Word>,
     immediates: Vec<U256>,
     /// First word of a static jump, its operand word, and the target pc.
@@ -502,7 +691,7 @@ struct Builder {
 /// between headers bounds how deep a build without tail calls can nest.
 const BLOCK_LIMIT: u32 = 128;
 
-impl Builder {
+impl<const PROFILE: bool> Builder<PROFILE> {
     fn emit(&mut self, kind: K, arg: u32) -> (usize, usize) {
         let first = self.items.len();
         self.items.push(Word {
@@ -512,6 +701,9 @@ impl Builder {
             self.items.push(Word {
                 raw: u64::from(arg) << 32,
             });
+        }
+        if PROFILE {
+            self.kinds.resize(self.items.len(), kind);
         }
         (first, self.items.len() - 1)
     }
@@ -549,10 +741,103 @@ impl Builder {
     }
 }
 
+fn intern_modulus(table: &mut Vec<crate::word::Modulus>, value: U256) -> u32 {
+    // Constant-pool neighbours commonly reuse the same modulus. Keep the
+    // lookup bounded even for bytecode with a different literal at every PC.
+    if let Some(index) = table.iter().rev().take(4).position(|m| m.value == value) {
+        return (table.len() - 1 - index) as u32;
+    }
+    let index = table.len() as u32;
+    table.push(crate::word::Modulus::new(value));
+    index
+}
+
 impl Schedule {
+    pub fn target(&self, pc: usize) -> Option<u32> {
+        self.jump_ip
+            .get(pc.checked_sub(self.base)?)
+            .copied()
+            .filter(|ip| *ip != u32::MAX)
+    }
+    #[cfg(test)]
     pub fn new(code: &[u8], fork: Fork) -> Self {
-        let mut b = Builder {
-            items: Vec::with_capacity(code.len() / 2 + 8),
+        Self::compile::<false>(code, fork, 0, false, None)
+    }
+    fn build<const MODE: u8>(
+        code: &[u8],
+        fork: Fork,
+        start: usize,
+        partial: bool,
+        recent: Option<&ColdJumps>,
+        diagnostic: &mut Option<Box<trace::Recorder>>,
+    ) -> Self {
+        if MODE == 2 {
+            let begin = std::time::Instant::now();
+            let mut plan = Self::compile::<false>(code, fork, start, partial, recent);
+            let elapsed = begin.elapsed();
+            plan.kinds = Self::compile::<true>(code, fork, start, partial, recent).kinds;
+            let mut blocks = 0;
+            let mut ip = 0;
+            while ip < plan.kinds.len() {
+                let kind = plan.kinds[ip];
+                blocks += usize::from(kind == K::Hdr);
+                ip += 1 + usize::from(kind.has_operand());
+            }
+            diagnostic.as_deref_mut().unwrap().compiled(blocks, elapsed);
+            plan
+        } else {
+            Self::compile::<false>(code, fork, start, partial, recent)
+        }
+    }
+    fn compile<const PROFILE: bool>(
+        raw: &[u8],
+        fork: Fork,
+        start: usize,
+        partial: bool,
+        recent: Option<&ColdJumps>,
+    ) -> Self {
+        // Compile the hot destination and the paths that led to it together.
+        // Every seed was proved against this exact code by the running frame.
+        // A sparse table or embedded PUSH data between paths is never decoded.
+        let mut ranges = Vec::new();
+        if partial {
+            let mut seeds = vec![start];
+            if let Some(recent) = recent {
+                seeds.extend(
+                    recent
+                        .seen
+                        .iter()
+                        .filter_map(|key| key.checked_sub(1))
+                        .map(|pc| pc as usize)
+                        .filter(|pc| pc.abs_diff(start) <= 32768),
+                );
+            }
+            seeds.sort_unstable();
+            let mut covered = 0;
+            for pc in seeds {
+                if pc < covered {
+                    continue;
+                }
+                let mut end = pc;
+                while end < raw.len() && end - pc < REGION_BYTES {
+                    let op = raw[end];
+                    end += 1 + push_len(op);
+                    if matches!(op, 0 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff) {
+                        break;
+                    }
+                }
+                covered = end.min(raw.len());
+                ranges.push(pc..covered);
+            }
+        } else {
+            ranges.push(0..raw.len());
+        }
+        let base = ranges[0].start;
+        let limit = ranges.last().unwrap().end;
+        let compiled_bytes: usize = ranges.iter().map(|r| r.len()).sum();
+        let mut b = Builder::<PROFILE> {
+            kinds: Vec::new(),
+            items: Vec::with_capacity(compiled_bytes / 2 + 8),
             immediates: Vec::new(),
             relocations: Vec::new(),
             header: None,
@@ -562,155 +847,319 @@ impl Schedule {
             high: 0,
             length: 0,
         };
-        let mut jump_ip = vec![u32::MAX; code.len()];
-        let at = |pc: usize| code.get(pc).copied();
-        let is_push = |op: u8| (0x5f..=0x7f).contains(&op) && basic(op, fork).is_some();
-        let mut pc = 0;
-        // Code after an unconditional exit is unreachable up to the next JUMPDEST.
-        let mut dead = false;
-        while pc < code.len() {
-            let op = code[pc];
-            let n = push_len(op);
-            if op == 0x5b {
-                b.close();
-                dead = false;
-                jump_ip[pc] = b.items.len() as u32;
-                b.open();
-                b.account(0, 0, 1);
-                pc += 1;
-                continue;
-            }
-            if dead {
-                pc += 1 + n;
-                continue;
-            }
-            if b.length >= BLOCK_LIMIT {
-                b.close();
-            }
-            if basic(op, fork).is_none() {
-                if let Some((take, give)) = general(op, fork) {
+        let mut moduli: Vec<crate::word::Modulus> = Vec::new();
+        let mut divisors = Vec::new();
+        let mut jump_ip = vec![u32::MAX; limit - base];
+        let mut destinations = Vec::new();
+        for range in ranges {
+            let end = range.end;
+            let code = &raw[..end];
+            let at = |pc: usize| code.get(pc).copied();
+            let is_push = |op: u8| (0x5f..=0x7f).contains(&op) && basic(op, fork).is_some();
+            let mut pc = range.start;
+            // Code after an unconditional exit is unreachable up to the next JUMPDEST.
+            let mut dead = false;
+            while pc < code.len() {
+                let op = code[pc];
+                let n = push_len(op);
+                if op == 0x5b {
+                    b.close();
+                    dead = false;
+                    if partial {
+                        destinations.push(pc as u32);
+                    }
+                    jump_ip[pc - base] = b.items.len() as u32;
                     b.open();
-                    b.account(take, give, 0);
-                    b.emit(K::Step, pc as u32);
-                } else {
+                    b.account(0, 0, 1);
+                    pc += 1;
+                    continue;
+                }
+                if dead {
+                    pc += 1 + n;
+                    continue;
+                }
+                if b.length >= BLOCK_LIMIT {
                     b.close();
-                    if op == 0x55 {
-                        b.emit(K::Sstore, 0);
-                    } else {
+                }
+                if basic(op, fork).is_none() {
+                    if let Some((take, give)) = general(op, fork) {
+                        b.open();
+                        b.account(take, give, 0);
                         b.emit(K::Step, pc as u32);
-                    }
-                    dead = !resumes(op, fork);
-                }
-                pc += 1;
-                continue;
-            }
-            b.open();
-            b.account_op(op, fork);
-            let next = pc + 1 + n;
-            match op {
-                0x5f..=0x7f => {
-                    let value = immediate(code, pc + 1, n);
-                    let small = u32::try_from(value).ok();
-                    let follow = at(next).filter(|f| basic(*f, fork).is_some());
-                    pc = next + 1;
-                    match (follow, small) {
-                        (Some(0x56), _) => {
-                            b.account_op(0x56, fork);
-                            b.static_jump(K::JumpS, value);
-                            b.close();
-                            dead = true;
-                        }
-                        (Some(0x57), _) => {
-                            b.account_op(0x57, fork);
-                            b.static_jump(K::JumpIS, value);
-                            b.close();
-                        }
-                        (Some(f), Some(arg)) if push_fused(f).is_some() => {
-                            b.account_op(f, fork);
-                            b.emit(push_fused(f).unwrap(), arg);
-                        }
-                        (Some(0x16), None) if value == MASK160 => {
-                            b.account_op(0x16, fork);
-                            b.emit(K::Mask160, 0);
-                        }
-                        (_, Some(arg)) => {
-                            b.emit(K::PushS, arg);
-                            pc = next;
-                        }
-                        (_, None) => {
-                            b.emit(K::PushW, b.immediates.len() as u32);
-                            b.immediates.push(value);
-                            pc = next;
-                        }
-                    }
-                }
-                0x10 | 0x11 | 0x14 | 0x15
-                    if at(next).is_some_and(is_push)
-                        && at(next + 1 + push_len(code[next])) == Some(0x57) =>
-                {
-                    let width = push_len(code[next]);
-                    b.account_op(code[next], fork);
-                    b.account_op(0x57, fork);
-                    let kind = match op {
-                        0x10 => K::LtJumpI,
-                        0x11 => K::GtJumpI,
-                        0x14 => K::EqJumpI,
-                        _ => K::IszeroJumpI,
-                    };
-                    b.static_jump(kind, immediate(code, next + 1, width));
-                    b.close();
-                    pc = next + 2 + width;
-                }
-                0x56 => {
-                    b.emit(K::Jump, 0);
-                    b.close();
-                    dead = true;
-                    pc = next;
-                }
-                0x57 => {
-                    b.emit(K::JumpI, 0);
-                    b.close();
-                    pc = next;
-                }
-                0x58 => {
-                    b.emit(K::PushS, pc as u32);
-                    pc = next;
-                }
-                0x90 if at(next) == Some(0x50) => {
-                    b.account_op(0x50, fork);
-                    b.emit(K::Nip, 0);
-                    pc = next + 1;
-                }
-                0x50 => {
-                    let mut count = 1u32;
-                    pc = next;
-                    while at(pc) == Some(0x50) {
-                        b.account_op(0x50, fork);
-                        count += 1;
-                        pc += 1;
-                    }
-                    if count == 1 {
-                        b.emit(K::Pop, 0);
                     } else {
-                        b.emit(K::PopN, count);
+                        b.close();
+                        if op == 0x5a {
+                            b.emit(K::Gas, 0);
+                        } else if op == 0x55 {
+                            b.emit(K::Sstore, 0);
+                        } else {
+                            b.emit(K::Step, pc as u32);
+                        }
+                        dead = !resumes(op, fork);
+                    }
+                    pc += 1;
+                    continue;
+                }
+                b.open();
+                b.account_op(op, fork);
+                let next = pc + 1 + n;
+                match op {
+                    0x90..=0x9e
+                        if matches!(code.get(next..next+7),
+                    Some([0x60, _, 0x90, 3, 0x80, swap, 0x90]) if *swap == op + 1)
+                            && at(next + 7).is_some_and(is_push)
+                            && at(next + 8 + push_len(code[next + 7])) == Some(0x57) =>
+                    {
+                        let push = code[next + 7];
+                        for byte in [0x60, 0x90, 3, 0x80, op + 1, 0x90, push, 0x57] {
+                            b.account_op(byte, fork);
+                        }
+                        b.static_jump(K::Countdown, immediate(code, next + 8, push_len(push)));
+                        b.items.last_mut().unwrap().raw =
+                            u64::from(op - 0x8f) | u64::from(code[next + 1]) << 8;
+                        b.close();
+                        pc = next + 9 + push_len(push);
+                    }
+                    0x80 if matches!(
+                        code.get(next..next + 4),
+                        Some([0x60, _, 0x1b | 0x1c, 0x18])
+                    ) && fork >= Fork::Constantinople =>
+                    {
+                        for byte in [0x60, code[next + 2], 0x18] {
+                            b.account_op(byte, fork);
+                        }
+                        b.emit(
+                            K::DupShiftXor,
+                            u32::from(code[next + 1]) | u32::from(code[next + 2]) << 8,
+                        );
+                        pc = next + 4;
+                    }
+                    0x51 if at(next).is_some_and(is_push)
+                        && at(next + 1 + push_len(code[next])) == Some(0x1d)
+                        && fork >= Fork::Constantinople =>
+                    {
+                        let n = push_len(code[next]);
+                        let shift = immediate(code, next + 1, n).saturating_to::<u32>().min(255);
+                        b.account_op(code[next], fork);
+                        b.account_op(0x1d, fork);
+                        b.emit(K::LoadSar, shift);
+                        pc = next + n + 2;
+                    }
+                    0x80..=0x8f if at(next) == Some(1) && at(next + 1) == Some(0x51) => {
+                        b.account_op(1, fork);
+                        b.account_op(0x51, fork);
+                        b.emit(K::DupAddLoad, u32::from(op - 0x80));
+                        pc = next + 2;
+                    }
+                    0x80 if at(next) == Some(0x91) && matches!(at(next + 1), Some(1 | 2)) => {
+                        let arithmetic = code[next + 1];
+                        b.account_op(0x91, fork);
+                        b.account_op(arithmetic, fork);
+                        b.emit(
+                            if arithmetic == 1 {
+                                K::DupSwapAdd
+                            } else {
+                                K::DupSwapMul
+                            },
+                            0,
+                        );
+                        pc = next + 2;
+                    }
+                    0x80..=0x8f
+                        if matches!(at(next), Some(0x80..=0x8f))
+                            && matches!(at(next + 1), Some(0x10 | 0x11 | 0x14))
+                            && at(next + 2).is_some_and(is_push)
+                            && at(next + 3 + push_len(code[next + 2])) == Some(0x57) =>
+                    {
+                        let cmp = code[next + 1];
+                        let push = code[next + 2];
+                        for byte in [code[next], cmp, push, 0x57] {
+                            b.account_op(byte, fork);
+                        }
+                        let kind = match cmp {
+                            0x10 => K::DupLtJump,
+                            0x11 => K::DupGtJump,
+                            _ => K::DupEqJump,
+                        };
+                        let target = immediate(code, next + 3, push_len(push));
+                        b.static_jump(kind, target);
+                        // Static relocation fills the high half of this operand.
+                        b.items.last_mut().unwrap().raw =
+                            u64::from(op - 0x80) | u64::from(code[next] - 0x80) << 8;
+                        b.close();
+                        pc = next + 4 + push_len(push);
+                    }
+                    0x5f..=0x7f => {
+                        let value = immediate(code, pc + 1, n);
+                        let small = u32::try_from(value).ok();
+                        let follow = at(next).filter(|f| basic(*f, fork).is_some());
+                        pc = next + 1;
+                        match (follow, small) {
+                            (Some(dup @ 0x80..=0x8f), _)
+                                if matches!(at(next + 1), Some(0x80..=0x8f))
+                                    && matches!(at(next + 2), Some(8 | 9)) =>
+                            {
+                                let second = code[next + 1];
+                                let op = code[next + 2];
+                                for byte in [dup, second, op] {
+                                    b.account_op(byte, fork);
+                                }
+                                let index = intern_modulus(&mut moduli, value);
+                                let kind = if op == 8 {
+                                    K::ConstDupAddMod
+                                } else {
+                                    K::ConstDupMulMod
+                                };
+                                let (_, operand) = b.emit(kind, index);
+                                b.items[operand].raw = (u64::from(index) << 32)
+                                    | u64::from(dup - 0x80)
+                                    | u64::from(second - 0x80) << 8;
+                                pc = next + 3;
+                            }
+                            (Some(0x91), _) if matches!(at(next + 1), Some(8 | 9)) => {
+                                let op = code[next + 1];
+                                b.account_op(0x91, fork);
+                                b.account_op(op, fork);
+                                b.emit(
+                                    if op == 8 {
+                                        K::ConstSwapAddMod
+                                    } else {
+                                        K::ConstSwapMulMod
+                                    },
+                                    intern_modulus(&mut moduli, value),
+                                );
+                                pc = next + 2;
+                            }
+                            (Some(0x90), _)
+                                if at(next + 1) == Some(4)
+                                    && value != U256::ZERO
+                                    && value.bit_len() <= 64 =>
+                            {
+                                b.account_op(0x90, fork);
+                                b.account_op(4, fork);
+                                b.emit(K::ConstDiv, divisors.len() as u32);
+                                divisors.push(crate::word::LimbDivisor::new(value.as_limbs()[0]));
+                                pc = next + 2;
+                            }
+                            (Some(0x56), _) => {
+                                b.account_op(0x56, fork);
+                                b.static_jump(K::JumpS, value);
+                                b.close();
+                                dead = true;
+                            }
+                            (Some(0x57), _) => {
+                                b.account_op(0x57, fork);
+                                b.static_jump(K::JumpIS, value);
+                                b.close();
+                            }
+                            (Some(f), Some(arg)) if push_fused(f).is_some() => {
+                                b.account_op(f, fork);
+                                b.emit(push_fused(f).unwrap(), arg);
+                            }
+                            (Some(0x16), None) if value == MASK160 => {
+                                b.account_op(0x16, fork);
+                                b.emit(K::Mask160, 0);
+                            }
+                            (Some(f @ (1 | 0x16..=0x18)), None) => {
+                                let kind = match f {
+                                    1 => K::WideAdd,
+                                    0x16 => K::WideAnd,
+                                    0x17 => K::WideOr,
+                                    _ => K::WideXor,
+                                };
+                                b.account_op(f, fork);
+                                b.emit(kind, b.immediates.len() as u32);
+                                b.immediates.push(value);
+                            }
+                            (_, Some(arg)) => {
+                                b.emit(K::PushS, arg);
+                                pc = next;
+                            }
+                            (_, None) => {
+                                b.emit(K::PushW, b.immediates.len() as u32);
+                                b.immediates.push(value);
+                                pc = next;
+                            }
+                        }
+                    }
+                    0x10 | 0x11 | 0x14 | 0x15
+                        if at(next).is_some_and(is_push)
+                            && at(next + 1 + push_len(code[next])) == Some(0x57) =>
+                    {
+                        let width = push_len(code[next]);
+                        b.account_op(code[next], fork);
+                        b.account_op(0x57, fork);
+                        let kind = match op {
+                            0x10 => K::LtJumpI,
+                            0x11 => K::GtJumpI,
+                            0x14 => K::EqJumpI,
+                            _ => K::IszeroJumpI,
+                        };
+                        b.static_jump(kind, immediate(code, next + 1, width));
+                        b.close();
+                        pc = next + 2 + width;
+                    }
+                    0x56 => {
+                        b.emit(K::Jump, 0);
+                        b.close();
+                        dead = true;
+                        pc = next;
+                    }
+                    0x57 => {
+                        b.emit(K::JumpI, 0);
+                        b.close();
+                        pc = next;
+                    }
+                    0x58 => {
+                        b.emit(K::PushS, pc as u32);
+                        pc = next;
+                    }
+                    0x90 if at(next) == Some(0x50) => {
+                        b.account_op(0x50, fork);
+                        b.emit(K::Nip, 0);
+                        pc = next + 1;
+                    }
+                    0x50 => {
+                        let mut count = 1u32;
+                        pc = next;
+                        while at(pc) == Some(0x50) {
+                            b.account_op(0x50, fork);
+                            count += 1;
+                            pc += 1;
+                        }
+                        if count == 1 {
+                            b.emit(K::Pop, 0);
+                        } else {
+                            b.emit(K::PopN, count);
+                        }
+                    }
+                    _ => {
+                        b.emit(plain(op), 0);
+                        pc = next;
                     }
                 }
-                _ => {
-                    b.emit(plain(op), 0);
-                    pc = next;
-                }
             }
+            // Running off the end of the code is an implicit STOP.
+            b.close();
+            b.emit(if end < raw.len() { K::Leave } else { K::Step }, end as u32);
         }
-        // Running off the end of the code is an implicit STOP.
-        b.close();
-        b.emit(K::Step, code.len() as u32);
         for (first, operand, target) in std::mem::take(&mut b.relocations) {
             // A relative displacement of zero marks an invalid destination,
             // which traps only when the jump is taken.
-            let displacement = target
-                .and_then(|pc| jump_ip.get(pc))
-                .filter(|ip| **ip != u32::MAX)
-                .map_or(0, |ip| (i64::from(*ip) - first as i64) as i32);
+            let dest = target.and_then(|pc| {
+                if let Some(&ip) = jump_ip
+                    .get(pc.wrapping_sub(base))
+                    .filter(|ip| **ip != u32::MAX)
+                {
+                    Some(ip)
+                } else if partial && raw.get(pc) == Some(&0x5b) {
+                    // Validate this external target only if execution takes the edge.
+                    Some(b.emit(K::Land, pc as u32).0 as u32)
+                } else {
+                    None
+                }
+            });
+            let displacement = dest.map_or(0, |ip| (i64::from(ip) - first as i64) as i32);
             // SAFETY: relocations name operand words written by `emit`.
             let raw = unsafe { b.items[operand].raw };
             b.items[operand] = Word {
@@ -718,8 +1167,19 @@ impl Schedule {
             };
         }
         Self {
+            literal: if start == 0 {
+                super::literal::LiteralExit::analyze(raw, fork)
+            } else {
+                None
+            },
+            kinds: b.kinds,
+            base,
+            destinations,
+            partial,
             items: b.items,
             jump_ip,
+            moduli,
+            divisors,
             immediates: b.immediates,
         }
     }
@@ -750,7 +1210,9 @@ mod tests {
     fn local_jump_proof_matches_forward_scan() {
         let mut seed = 99u64;
         let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as u8
         };
         let mut programs: Vec<Vec<u8>> = vec![

@@ -1,14 +1,16 @@
 //! Frontier through Osaka execution state and EVM message frames.
 use crate::Fork;
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_primitives::map::{HashMap, HashSet};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use std::sync::Arc;
 
 mod access;
 mod analysis;
 mod frame;
+mod literal;
 mod slots;
 mod stack;
+pub mod trace;
 
 pub use analysis::{CodeCache, Tiering};
 pub type SlotStore = HashMap<U256, U256>;
@@ -109,6 +111,8 @@ enum Buffer<'b> {
     Shared(Bytes),
     /// Bytes inside the memory of the suspended calling frame.
     Parent(*const u8, usize),
+    /// Immutable code retained by the active VM code cache.
+    Cached(*const u8, usize),
 }
 impl std::ops::Deref for Buffer<'_> {
     type Target = [u8];
@@ -118,7 +122,9 @@ impl std::ops::Deref for Buffer<'_> {
             Self::Shared(b) => b,
             // SAFETY: the caller's memory is neither resized nor written
             // until this frame has completed.
-            Self::Parent(start, len) => unsafe { std::slice::from_raw_parts(*start, *len) },
+            Self::Parent(start, len) | Self::Cached(start, len) => unsafe {
+                std::slice::from_raw_parts(*start, *len)
+            },
         }
     }
 }
@@ -134,7 +140,7 @@ struct Invocation<'b> {
     code: Buffer<'b>,
     input: Buffer<'b>,
     gas: u64,
-    schedule: Option<Arc<analysis::Schedule>>,
+    schedule: Option<analysis::Plan>,
     patience: u32,
     source: Option<Address>,
     completion: Completion,
@@ -151,6 +157,7 @@ enum Resume {
 }
 
 enum Exit {
+    ContinueCold,
     Halt(Outcome),
     Enter,
 }
@@ -160,11 +167,13 @@ pub struct Vm<'a> {
     pub fork: Fork,
     pub refund: i64,
     pub logs: Vec<Event>,
+    pub(crate) encoded_logs: Option<crate::trie::EncodedLogs>,
     pub cache: CodeCache,
     undo: Vec<Undo>,
     warm_accounts: access::AccessSet<Address, 8>,
     slots: slots::SlotTable,
     /// The call a frame has just requested, with how to resume its caller.
+    last_code: Option<(Address, Bytes)>,
     child: Option<(Invocation<'static>, Resume)>,
     touched: HashSet<Address>,
     created: HashSet<Address>,
@@ -189,11 +198,13 @@ impl<'a> Vm<'a> {
             fork,
             refund: 0,
             logs: Vec::new(),
+            encoded_logs: None,
             cache: CodeCache::default(),
             undo: Vec::new(),
             warm_accounts: Default::default(),
             slots: Default::default(),
             child: None,
+            last_code: None,
             touched: HashSet::default(),
             created: HashSet::default(),
             destruct: HashSet::default(),
@@ -273,6 +284,7 @@ impl<'a> Vm<'a> {
     /// world state. Storage written through `call` or `create` is visible in
     /// `state` only after this.
     pub fn finish(&mut self) {
+        self.last_code = None;
         for slot in &self.slots.slots {
             if slot.value == slot.original {
                 continue;
@@ -325,13 +337,21 @@ impl<'a> Vm<'a> {
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             undo: self.undo.len(),
-            logs: self.logs.len(),
+            logs: self
+                .encoded_logs
+                .as_ref()
+                .map_or(self.logs.len(), |log| log.0.len()),
             refund: self.refund,
         }
     }
     fn revert(&mut self, c: Checkpoint, nested: bool) {
+        self.last_code = None;
         let mut keep_ripemd_touch = false;
-        self.logs.truncate(c.logs);
+        if let Some(log) = &mut self.encoded_logs {
+            log.0.truncate(c.logs);
+        } else {
+            self.logs.truncate(c.logs);
+        }
         self.refund = c.refund;
         while self.undo.len() > c.undo {
             match self.undo.pop().unwrap() {
@@ -401,16 +421,27 @@ impl<'a> Vm<'a> {
         }
     }
     /// The EIP-7702 delegate of an account and whether the account is dead.
-    fn probe(&self, a: Address) -> (Option<Address>, bool) {
-        match self.state.get(&a) {
-            None => (None, true),
-            Some(account) => (
-                (self.fork >= Fork::Prague)
-                    .then(|| delegation(&account.code))
-                    .flatten(),
-                self.fork >= Fork::Spurious && account.empty(),
-            ),
+    fn probe(&mut self, a: Address) -> (Option<Address>, bool) {
+        if self
+            .last_code
+            .as_ref()
+            .is_none_or(|(address, _)| *address != a)
+        {
+            let Some(account) = self.state.get(&a) else {
+                return (None, true);
+            };
+            if account.code.is_empty() {
+                return (None, self.fork >= Fork::Spurious && account.empty());
+            }
+            self.last_code = Some((a, account.code.clone()));
         }
+        let code = &self.last_code.as_ref().unwrap().1;
+        (
+            (self.fork >= Fork::Prague)
+                .then(|| delegation(code))
+                .flatten(),
+            false,
+        )
     }
 
     pub fn call(
@@ -421,8 +452,19 @@ impl<'a> Vm<'a> {
         input: &[u8],
         gas: u64,
     ) -> Outcome {
+        self.call_mode::<0>(caller, to, value, input, gas)
+    }
+    pub(crate) fn call_mode<const MODE: u8>(
+        &mut self,
+        caller: Address,
+        to: Address,
+        value: U256,
+        input: &[u8],
+        gas: u64,
+    ) -> Outcome {
+        self.last_code = None;
         self.warm_address(to);
-        let start = self.message(
+        let start = self.message::<MODE>(
             Context {
                 address: to,
                 caller,
@@ -434,8 +476,9 @@ impl<'a> Vm<'a> {
             Some((caller, to, value)),
             Buffer::Borrowed(input),
             gas,
+            &mut Vec::new(),
         );
-        self.drive(start)
+        self.drive::<MODE>(start)
     }
     pub fn create(
         &mut self,
@@ -445,6 +488,17 @@ impl<'a> Vm<'a> {
         init: &[u8],
         gas: u64,
     ) -> Outcome {
+        self.create_mode::<0>(caller, address, value, init, gas)
+    }
+    pub(crate) fn create_mode<const MODE: u8>(
+        &mut self,
+        caller: Address,
+        address: Address,
+        value: U256,
+        init: &[u8],
+        gas: u64,
+    ) -> Outcome {
+        self.last_code = None;
         self.warm_address(address);
         let start = self.deploy(
             Context {
@@ -457,15 +511,16 @@ impl<'a> Vm<'a> {
             Buffer::Borrowed(init),
             gas,
         );
-        self.drive(start)
+        self.drive::<MODE>(start)
     }
-    fn message<'b>(
+    fn message<'b, const MODE: u8>(
         &mut self,
         ctx: Context,
         code_address: Address,
         transfer: Option<(Address, Address, U256)>,
         input: Buffer<'b>,
         gas: u64,
+        returned: &mut Vec<u8>,
     ) -> Start<'b> {
         if ctx.depth > 1024
             || transfer.is_some_and(|(from, _, v)| !v.is_zero() && self.balance(from) < v)
@@ -479,39 +534,65 @@ impl<'a> Vm<'a> {
         let result = if let Some(result) =
             crate::precompile::execute(self.fork, code_address, &input, gas)
         {
+            if MODE == 2 {
+                self.cache.recorder().precompile(code_address);
+            }
             match result {
                 Ok((used, data)) if used <= gas => Outcome::ok(gas - used, data),
                 _ => Outcome::fail(0),
             }
         } else {
             let mut src = code_address;
-            let mut account = self.state.get(&src);
+            let mut raw = self
+                .last_code
+                .as_ref()
+                .filter(|(at, _)| *at == src)
+                .map(|(_, code)| code)
+                .or_else(|| self.state.get(&src).map(|a| &a.code));
             if self.fork >= Fork::Prague {
-                if let Some(target) = account.and_then(|x| delegation(&x.code)) {
+                if let Some(target) = raw.and_then(|code| delegation(code)) {
                     src = target;
-                    account = self.state.get(&src);
+                    raw = self.state.get(&src).map(|a| &a.code);
                 }
             }
-            let raw = account.map(|x| &x.code).unwrap_or_default();
+            let raw = raw.unwrap_or_default();
             if raw.is_empty() {
                 Outcome::ok(gas, Vec::new())
             } else {
                 let patience = self.cache.tiering.jumps(raw.len());
-                let (code, schedule) = self.cache.enter(src, raw, self.fork);
-                return Start::Execute(Invocation {
-                    ctx,
-                    code: Buffer::Shared(code),
-                    input,
-                    gas,
-                    schedule,
-                    patience,
-                    source: Some(src),
-                    completion: Completion {
-                        checkpoint: cp,
-                        deploy: None,
-                        nested: ctx.depth != 0,
-                    },
-                });
+                let (code, schedule) = self.cache.enter::<MODE>(src, raw, self.fork);
+                if let Some(literal) = schedule.as_deref().and_then(|s| s.literal.as_ref()) {
+                    if MODE == 2 {
+                        self.cache.recorder().literal(literal.success);
+                    }
+                    if let Some(left) = gas.checked_sub(literal.gas) {
+                        returned.clear();
+                        returned.extend_from_slice(&literal.output);
+                        Outcome {
+                            success: literal.success,
+                            reverted: !literal.success,
+                            gas_remaining: left,
+                            output: std::mem::take(returned),
+                        }
+                    } else {
+                        Outcome::fail(0)
+                    }
+                } else {
+                    return Start::Execute(Invocation {
+                        ctx,
+                        code,
+                        input,
+                        gas,
+                        schedule,
+                        patience,
+                        source: Some(src),
+                        completion: Completion {
+                            checkpoint: cp,
+                            deploy: None,
+                            nested: ctx.depth != 0,
+                        },
+                    });
+                }
             }
         };
         if !result.success {
@@ -572,6 +653,7 @@ impl<'a> Vm<'a> {
                 res = Outcome::fail(0);
             } else if let Some(left) = res.gas_remaining.checked_sub(res.output.len() as u64 * 200)
             {
+                self.last_code = None;
                 self.state.get_mut(&a).unwrap().code = res.output.clone().into();
                 res.gas_remaining = left;
             } else if self.fork >= Fork::Homestead {
@@ -585,43 +667,72 @@ impl<'a> Vm<'a> {
         }
         res
     }
-    fn enter<'b>(&mut self, invocation: Invocation<'b>) -> (frame::Frame<'b>, Completion) {
-        let (stack, memory) = self.cache.frames.pop().unwrap_or_default();
-        frame::Frame::new(invocation, stack, memory)
+    fn enter<'b>(
+        &mut self,
+        invocation: Invocation<'b>,
+        stack: stack::Stack,
+    ) -> (frame::Frame<'b>, Completion) {
+        let (memory, jumps) = self.cache.memories.pop().unwrap_or_default();
+        let (mut frame, completion) = frame::Frame::new(invocation, stack, memory);
+        frame.jumps = jumps;
+        (frame, completion)
     }
 
-    fn drive(&mut self, start: Start<'_>) -> Outcome {
-        let (mut current, mut completion) = match start {
-            Start::Complete(outcome) => return outcome,
-            Start::Execute(invocation) => self.enter(invocation),
+    fn drive<const MODE: u8>(&mut self, start: Start<'_>) -> Outcome {
+        let Start::Execute(invocation) = start else {
+            let Start::Complete(result) = start else {
+                unreachable!()
+            };
+            return result;
         };
-        // A nested EVM call suspends its parent in this vector. Native stack
-        // consumption is constant even at the protocol's maximum call depth.
-        let mut callers = Vec::new();
+        let stack = self.cache.stack.take().unwrap_or_default();
+        let (mut root, completion) = self.enter(invocation, stack);
+        let mut children: Vec<(frame::Frame<'_>, Completion, Resume)> = Vec::new();
         loop {
-            let outcome = match current.execute(self) {
+            // A parent stays in place across sibling calls. Only the active
+            // leaf owns the stack slab and may grow its memory.
+            let frame = children
+                .last_mut()
+                .map(|child| &mut child.0)
+                .unwrap_or(&mut root);
+            let outcome = match frame.execute_mode::<MODE>(self) {
+                Ok(Exit::ContinueCold) => unreachable!("handled inside frame"),
                 Ok(Exit::Enter) => {
                     let (invocation, resume) = self.child.take().expect("child frame");
-                    callers.push((current, completion, resume));
-                    (current, completion) = self.enter(invocation);
+                    let mut buffer = std::mem::take(&mut frame.returned);
+                    buffer.clear();
+                    let (mut child, checkpoint) = self.enter(invocation, frame.stack.child());
+                    child.returned = buffer;
+                    children.push((child, checkpoint, resume));
                     continue;
                 }
                 Ok(Exit::Halt(res)) => res,
                 Err(()) => Outcome::fail(0),
             };
-            current.stack.clear();
-            current.memory.clear();
-            if current.memory.capacity() > 1024 * 1024 {
-                current.memory = Vec::new();
+            let mut memory = std::mem::take(&mut frame.memory);
+            memory.clear();
+            if memory.capacity() > 1024 * 1024 {
+                memory = Vec::new();
             }
-            self.cache.frames.push((current.stack, current.memory));
-            let result = self.complete(completion, outcome);
-            let Some((parent, action, resume)) = callers.pop() else {
-                return result;
-            };
-            current = parent;
-            completion = action;
-            current.resume(resume, result);
+            let mut jumps = frame.jumps.take();
+            if let Some(proofs) = jumps.as_deref_mut() {
+                *proofs = Default::default();
+            }
+            self.cache.memories.push((memory, jumps));
+            if let Some((child, action, resume)) = children.pop() {
+                let result = self.complete(action, outcome);
+                let parent = children
+                    .last_mut()
+                    .map(|child| &mut child.0)
+                    .unwrap_or(&mut root);
+                parent.stack.reclaim(child.stack);
+                parent.resume(resume, result);
+            } else {
+                root.stack.clear();
+                self.cache.stack = Some(root.stack);
+                self.cache.retired.clear();
+                return self.complete(completion, outcome);
+            }
         }
     }
 }
