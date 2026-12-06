@@ -1,0 +1,167 @@
+use super::*;
+
+fn execute(code: &[u8], fork: Fork, gas: u64, cache: &mut CodeCache) -> Outcome {
+    let mut world = World::new();
+    let to = short_address(1111);
+    world.insert(
+        to,
+        Account {
+            code: code.to_vec(),
+            ..Account::default()
+        },
+    );
+    let mut vm = Vm::new(fork, &mut world, Env::default());
+    std::mem::swap(&mut vm.cache, cache);
+    let outcome = vm.call(Address::ZERO, to, U256::ZERO, &[], gas);
+    std::mem::swap(&mut vm.cache, cache);
+    outcome
+}
+fn both(code: &[u8], fork: Fork, gas: u64) -> Outcome {
+    let mut cache = CodeCache::default();
+    let cold = execute(code, fork, gas, &mut cache);
+    let hot = execute(code, fork, gas, &mut cache);
+    assert_eq!(cold, hot, "{:02x?}", code);
+    cold
+}
+
+#[test]
+fn truncated_push_jump_data_and_stack_boundaries() {
+    assert!(both(&[0x7f, 0x5b], Fork::Osaka, 3).success);
+    assert!(!both(&[0x60, 0x5b, 0x60, 1, 0x56], Fork::Osaka, 100).success);
+    assert!(both(&[0x5f, 0x60, 0xff, 0x57], Fork::Osaka, 15).success);
+    assert!(both(&[0x5f; 1024], Fork::Osaka, 2048).success);
+    assert!(!both(&[0x5f; 1025], Fork::Osaka, 10000).success);
+    assert!(!both(&[0x50], Fork::Osaka, 100).success);
+}
+
+#[test]
+fn gas_is_observed_at_instruction_and_mem_growth_is_rounded() {
+    // GAS; PUSH0; MSTORE; MSIZE; PUSH1 32; MSTORE; PUSH1 64; PUSH0; RETURN
+    let out = both(
+        &[0x5a, 0x5f, 0x52, 0x59, 0x60, 32, 0x52, 0x60, 64, 0x5f, 0xf3],
+        Fork::Osaka,
+        100,
+    );
+    assert_eq!(out.output.len(), 64);
+    assert_eq!(out.output[31], 98);
+    assert_eq!(out.output[63], 32);
+    assert_eq!(out.gas_remaining, 74);
+}
+
+#[test]
+fn ternary_fusion_and_invalid_untaken_static_jump() {
+    for (op, b) in [(0x14, 1), (0x10, 0), (0x11, 0)] {
+        let code = [
+            0x60, 1, 0x60, 1, op, 0x60, 11, 0x57, 0x60, 42, 0x00, 0x5b, 0x5f, 0x5f, 0xf3,
+        ];
+        let o = both(&code, Fork::Osaka, 100);
+        assert!(o.success);
+        assert_eq!(o.gas_remaining, if b == 1 { 73 } else { 75 });
+    }
+    let mut cache = CodeCache::default();
+    let code = [0x5f, 0x5f, 0x5f, 0x50, 0x50, 0x50, 0x00];
+    assert_eq!(execute(&code, Fork::Osaka, 12, &mut cache).gas_remaining, 0);
+    assert!(execute(&code, Fork::Osaka, 12, &mut cache).success);
+}
+
+#[test]
+fn fork_gates() {
+    assert!(!both(&[0x5f], Fork::Paris, 100).success);
+    assert!(!both(&[0x5f, 0x1e], Fork::Prague, 100).success);
+    assert!(both(&[0x5f, 0x1e], Fork::Osaka, 7).success);
+}
+
+#[test]
+fn revert_restores_storage_balance_logs_and_refund() {
+    let from = short_address(300);
+    let to = short_address(301);
+    let mut world = World::new();
+    world.insert(
+        from,
+        Account {
+            balance: U256::from(10),
+            ..Default::default()
+        },
+    );
+    world.insert(
+        to,
+        Account {
+            code: vec![0x5f, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd],
+            storage: HashMap::from([(U256::ZERO, U256::ONE)]),
+            ..Default::default()
+        },
+    );
+    let before = world.clone();
+    let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+    let out = vm.call(from, to, U256::ONE, &[], 50000);
+    assert!(out.reverted && out.gas_remaining > 0);
+    assert_eq!(vm.refund, 0);
+    assert!(vm.logs.is_empty());
+    assert_eq!(*vm.state, before);
+}
+
+#[test]
+fn initcode_collision_and_code_deposit() {
+    let from = short_address(300);
+    let to = create_address(from, 0);
+    let mut world = World::new();
+    let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+    let init = [0x60, 42, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3];
+    let out = vm.create(from, to, U256::ZERO, &init, 220);
+    assert_eq!(out.output, [42]);
+    assert_eq!(vm.state[&to].code, [42]);
+    assert_eq!(out.gas_remaining, 4);
+    assert_eq!(
+        vm.create(from, to, U256::ZERO, &init, 220),
+        Outcome::fail(0)
+    );
+}
+
+#[test]
+fn call_depth_limit_is_independent_of_native_stack() {
+    let to = short_address(1111);
+    // Each frame requests its own child, loads the returned count, and adds
+    // one. The refused child transfers no bytes and leaves zeroed memory.
+    let program = [
+        0x60, 32, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x30, 0x5a, 0x60, 64, 0x90, 0x03, 0xf1, 0x50,
+        0x60, 0, 0x51, 0x60, 1, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+    ];
+    let mut world = World::new();
+    world.insert(
+        to,
+        Account {
+            code: program.to_vec(),
+            ..Default::default()
+        },
+    );
+    let mut vm = Vm::new(Fork::Frontier, &mut world, Env::default());
+    let out = vm.call(Address::ZERO, to, U256::ZERO, &[], 300000);
+    assert!(out.success);
+    assert_eq!(U256::from_be_slice(&out.output), U256::from(1025));
+}
+
+#[test]
+fn net_sstore_refunds_restore_original_and_stipend_cannot_write() {
+    let to = short_address(1111);
+    // Clear, restore nonzero original, and read the now-warm slot.
+    let program = [0x5f, 0x5f, 0x55, 0x60, 42, 0x5f, 0x55, 0x5f, 0x54];
+    let mut world = World::new();
+    world.insert(
+        to,
+        Account {
+            code: program.to_vec(),
+            storage: HashMap::from([(U256::ZERO, U256::from(42))]),
+            ..Default::default()
+        },
+    );
+    let mut vm = Vm::new(Fork::Osaka, &mut world, Env::default());
+    assert_eq!(
+        vm.call(Address::ZERO, to, U256::ZERO, &[], 60000)
+            .gas_remaining,
+        54789
+    );
+    assert_eq!(vm.refund, 2800);
+    vm.state.get_mut(&to).unwrap().code = vec![0x5f, 0x5f, 0x55];
+    assert!(!vm.call(Address::ZERO, to, U256::ZERO, &[], 2304).success);
+    assert_eq!(vm.state[&to].storage[&U256::ZERO], U256::from(42));
+}

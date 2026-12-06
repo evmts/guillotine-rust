@@ -1,0 +1,31 @@
+[package]
+name = "guillotine-rust"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Guillotine Ethereum Virtual Machine interpreter in Rust"
+
+[features]
+nightly-tco = []
+
+[dependencies]
+alloy-primitives = {version = "1", features = ["serde"]}
+hex = "0.4"
+k256 = { version = "0.13", features = ["ecdsa"] }
+num-bigint = "0.4"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = {version = "1", features = ["raw_value"]}
+
+ark-bn254 = "0.5"
+ark-ec = "0.5"
+ark-ff = "0.5"
+blst = "0.3"
+c-kzg = "2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
+ripemd = "0.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

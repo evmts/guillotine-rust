@@ -20,7 +20,7 @@ GUIL_URL=$("$CFBOX" sign --hours 24 cache/evm2-turbo-guillotine-bins.tzst)
 HC_URL=$("$CFBOX" sign --hours 24 cache/evm-hillclimb-suite.tzst)
 TARGET_URL=$("$CFBOX" sign --hours 24 cache/guillotine-rust-target.tzst)
 
-"$CFBOX" run --cpu 4 --r2 \
+exec "$CFBOX" run --cpu 4 --r2 \
   --env "RUST_URL=$RUST_URL" \
   --env "EEST_URL=$EEST_URL" \
   --env "W45_URL=$W45_URL" \
@@ -37,28 +37,50 @@ TARGET_URL=$("$CFBOX" sign --hours 24 cache/guillotine-rust-target.tzst)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq clang lld cmake pkg-config libgmp-dev libssl-dev zstd > /dev/null
 mkdir -p /tmp/eest /tmp/bins /tmp/hillclimb
-curl -fsS "$RUST_URL" | zstd -dcq | tar -xf - -C / &
-P1=$!
-P2=""; P3=""; P4=""; P5=""; P6=""
+# Stage large downloads on container disk. A blocked transfer and an expensive
+# extraction can then be distinguished in the durable Cloudflare job log.
+restore() {
+  local label="$1" url="$2" dest="$3"
+  local archive="/tmp/guillotine-$label.tzst"
+  echo "Downloading $label"
+  curl -fsS --retry 3 --speed-limit 1024 --speed-time 90 "$url" -o "$archive"
+  echo "Extracting $label ($(stat -c %s "$archive") compressed bytes)"
+  tar --warning=no-unknown-keyword --use-compress-program=unzstd -xf "$archive" -C "$dest"
+  rm "$archive"
+  echo "Restored $label"
+}
+jobs=()
+restore rust "$RUST_URL" / &
+jobs+=("$!")
 if [[ "$NEED_EEST" == "1" ]]; then
-  curl -fsS "$EEST_URL" | zstd -dcq | tar -xf - -C /tmp/eest &
-  P2=$!
+  restore eest "$EEST_URL" /tmp/eest &
+  jobs+=("$!")
 fi
 if [[ "$NEED_BENCH" == "1" ]]; then
-  curl -fsS "$W45_URL" | zstd -dcq | tar -xf - -C /tmp &
-  P3=$!
-  curl -fsS "$GUIL_URL" | zstd -dcq | tar -xf - -C /tmp/bins &
-  P4=$!
+  restore workloads "$W45_URL" /tmp &
+  jobs+=("$!")
+  restore zig "$GUIL_URL" /tmp/bins &
+  jobs+=("$!")
 fi
 if [[ "$NEED_HILLCLIMB" == "1" ]]; then
-  (curl -fsS "$HC_URL" | zstd -dcq | tar -xf - -C /tmp/hillclimb || true) &
-  P5=$!
+  restore hillclimb "$HC_URL" /tmp/hillclimb &
+  jobs+=("$!")
 fi
 if [[ "$USE_BUILD_CACHE" == "1" ]]; then
-  (curl -fsS "$TARGET_URL" 2>/dev/null | zstd -dcq | tar -xf - -C /work || true) &
-  P6=$!
+  status=$(curl -sS --retry 2 -w "%{http_code}" -o /tmp/target-cache.tzst "$TARGET_URL")
+  case "$status" in
+    200) tar --use-compress-program=unzstd -xf /tmp/target-cache.tzst -C /work
+         # Cargo checks source mtimes against fingerprints from the cached build.
+         # A checkout transported with its original timestamps can look older.
+         touch /work/Cargo.toml
+         find /work/src -type f -name "*.rs" -exec touch {} +
+         ;;
+    404) echo "No cached target directory" ;;
+    *) echo "Build cache HTTP $status" >&2; exit 1 ;;
+  esac
+  rm -f /tmp/target-cache.tzst
 fi
-wait $P1 ${P2:+$P2} ${P3:+$P3} ${P4:+$P4} ${P5:+$P5} ${P6:+$P6}
+for job in "${jobs[@]}"; do wait "$job"; done
 export PATH="/root/.cargo/bin:$PATH"
 export EEST_DIR=/tmp/eest/fixtures/state_tests
 cd /work
