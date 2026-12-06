@@ -1,0 +1,15 @@
+build/
+.build/
+target/
+out/
+dist/
+*.o
+*.a
+*.so
+*.dylib
+test-fixtures/
+fixtures/
+.cache/
+*.tzst
+*.tar.gz
+.DS_Store
