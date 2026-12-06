@@ -110,30 +110,51 @@ fn divrem<const REM: bool>(a: U256, b: U256) -> U256 {
     if REM { r } else { q }
 }
 
+// Standard curve fields have optimized Montgomery kernels in ark-ff. Inputs
+// are already reduced. Convert one operand into Montgomery form, multiply
+// by the other as raw limbs, and the product is already in EVM representation.
+#[inline]
+fn field_product<C: ark_ff::MontConfig<4>>(x: U256, y: U256) -> U256 {
+    use ark_ff::{BigInt, Fp, MontBackend};
+    type Field<C> = Fp<MontBackend<C, 4>, 4>;
+    let lhs = Field::<C>::new(BigInt(x.into_limbs()));
+    let rhs = Field::<C>::new_unchecked(BigInt(y.into_limbs()));
+    U256::from_limbs((lhs * rhs).0.0)
+}
 /// Reduction constants for a literal modulus in a scheduled arithmetic instruction.
 pub(crate) struct Modulus {
     pub value: U256,
-    r2: U256,
-    inverse: u64,
+    reduction: Reduction,
+}
+enum Reduction {
+    Generic,
+    Montgomery { r2: U256, inverse: u64 },
+    Bn254Scalar,
+    Bn254Base,
 }
 impl Modulus {
     pub fn new(value: U256) -> Self {
+        use ark_ff::PrimeField;
         let limb = value.as_limbs()[0];
-        if limb & 1 == 0 || value.bit_len() <= 64 {
-            return Self {
-                value,
-                r2: U256::ZERO,
-                inverse: 0,
-            };
-        }
+        let reduction = if limb & 1 == 0 || value.bit_len() <= 64 {
+            Reduction::Generic
+        } else if value == U256::from_limbs(ark_bn254::Fr::MODULUS.0) {
+            Reduction::Bn254Scalar
+        } else if value == U256::from_limbs(ark_bn254::Fq::MODULUS.0) {
+            Reduction::Bn254Base
+        } else {
+            Self::montgomery(value, limb)
+        };
+        Self { value, reduction }
+    }
+    fn montgomery(value: U256, limb: u64) -> Reduction {
         let mut inverse = 1u64;
         // Newton iteration doubles the number of correct low bits each time.
         for _ in 0..6 {
             inverse = inverse.wrapping_mul(2u64.wrapping_sub(limb.wrapping_mul(inverse)));
         }
         let radix = value.wrapping_neg() % value;
-        Self {
-            value,
+        Reduction::Montgomery {
             r2: radix.mul_mod(radix, value),
             inverse: inverse.wrapping_neg(),
         }
@@ -141,13 +162,19 @@ impl Modulus {
     #[inline]
     pub fn eval<const OP: u8>(&self, x: U256, y: U256) -> U256 {
         let m = self.value;
-        if OP == 9 && self.inverse != 0 && lt(x, m) && lt(y, m) {
-            let product = if eq(x, y) {
-                x.square_redc(m, self.inverse)
-            } else {
-                x.mul_redc(y, m, self.inverse)
+        if OP == 9 && lt(x, m) && lt(y, m) {
+            let (r2, inverse) = match self.reduction {
+                Reduction::Bn254Scalar => return field_product::<ark_bn254::FrConfig>(x, y),
+                Reduction::Bn254Base => return field_product::<ark_bn254::FqConfig>(x, y),
+                Reduction::Generic => return ternary(OP, x, y, m),
+                Reduction::Montgomery { r2, inverse } => (r2, inverse),
             };
-            return product.mul_redc(self.r2, m, self.inverse);
+            let product = if eq(x, y) {
+                x.square_redc(m, inverse)
+            } else {
+                x.mul_redc(y, m, inverse)
+            };
+            return product.mul_redc(r2, m, inverse);
         }
         ternary(OP, x, y, m)
     }
@@ -404,9 +431,17 @@ mod tests {
                 assert_eq!(number(q), &x / d);
                 assert_eq!(BigUint::from(r), &x % d);
             }
-            for modulus in [m, m - U256::ONE, U256::ZERO, U256::from(97)] {
+            use ark_ff::PrimeField;
+            for modulus in [
+                m,
+                m - U256::ONE,
+                U256::ZERO,
+                U256::from(97),
+                U256::from_limbs(ark_bn254::Fr::MODULUS.0),
+                U256::from_limbs(ark_bn254::Fq::MODULUS.0),
+            ] {
                 let prepared = Modulus::new(modulus);
-                for (lhs, rhs) in [(a, b), (a, a), (a >> 1, b >> 1)] {
+                for (lhs, rhs) in [(a, b), (a, a), (a >> 1, b >> 1), (a >> 3, b >> 3)] {
                     assert_eq!(prepared.eval::<8>(lhs, rhs), lhs.add_mod(rhs, modulus));
                     assert_eq!(prepared.eval::<9>(lhs, rhs), lhs.mul_mod(rhs, modulus));
                 }
