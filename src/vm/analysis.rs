@@ -874,15 +874,20 @@ impl Schedule {
         if partial {
             let mut seeds = vec![start];
             if let Some(recent) = recent {
+                // An indirect loop can alternate between a few targets on
+                // opposite sides of a jump table. Link its hot cycle in one
+                // schedule without decoding the intervening table entries.
+                let small_cycle = recent.proven <= 12;
+                let span = if small_cycle { 32768 } else { 1024 };
                 seeds.extend(
                     recent
                         .seen
                         .iter()
                         .zip(&recent.visits)
-                        .filter(|(_, visits)| **visits >= 2)
+                        .filter(|(_, visits)| small_cycle || **visits >= 2)
                         .filter_map(|(key, _)| key.checked_sub(1))
                         .map(|pc| pc as usize)
-                        .filter(|pc| pc.abs_diff(start) <= 1024)
+                        .filter(|pc| pc.abs_diff(start) <= span)
                         .take(7),
                 );
             }

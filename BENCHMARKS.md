@@ -8,21 +8,23 @@ Fleet scores use Zig median time divided by Rust median time, so a score above 1
 |---|---:|---:|---:|---:|---:|
 | Fleet board before sprint | 0.908× | 0.849× | | | |
 | First tracing milestone (437b171b) | 0.972× | 0.935× | 0.959× | 100/214 | 99/214 |
-| Nightly, tail calls | 1.042× | 1.005× | 1.029× | 111/214 | 110/214 |
-| Nightly, tail calls and PGO | 1.074× | 1.031× | 1.059× | 114/214 | 115/214 |
+| Nightly, tail calls | 1.101× | 1.059× | 1.086× | 113/214 | 118/214 |
+| Nightly, tail calls and PGO | 1.099× | 1.055× | 1.083× | 113/214 | 115/214 |
 
-The PGO build exceeded Zig in both modes and fell short of the 1.15× target. Both final nightly binaries matched Zig on all 214 workloads in each mode. Both engines ran pinned to the same CPU with three warmups, 15–75 samples and a 120 ms target. The profile-guided build trained on nine workloads from the separate 45-workload suite. The 214 fleet fixtures were held out.
+The final builds exceeded Zig in both modes and fell short of the 1.15× target. Both final nightly binaries matched Zig on all 214 workloads in each mode. Both engines ran pinned to the same CPU with three warmups, 15–75 samples and a 120 ms target. The profile-guided build trained on nine workloads from the separate 45-workload suite. The 214 fleet fixtures were held out.
 
 | Selected workload, nightly PGO | Warm speedup | Cold speedup |
 |---|---:|---:|
-| `keccak_0b_empty_burst` | 1.14× | 1.61× |
-| `ctl_jump_table_2048` | 0.85× | 0.25× |
-| `tr_tload_miss_2048` | 2.55× | 3.27× |
-| `real_zk_poseidon_rollup_osaka` | 1.06× | 1.03× |
-| `real_clob_matching_engine_osaka` | 1.32× | 1.24× |
-| `curve_stableswap` (45-workload suite) | 0.83× | 0.38× |
-| `curve_3pool` (45-workload suite) | 0.94× | 0.78× |
-| `loop_staticcall` (45-workload suite) | 0.89× | 0.71× |
+| `keccak_0b_empty_burst` | 1.76× | 1.62× |
+| `ctl_jump_table_2048` | 0.91× | 1.12× |
+| `tr_tload_miss_2048` | 1.91× | 2.98× |
+| `real_zk_poseidon_rollup_osaka` | 1.13× | 1.21× |
+| `real_clob_matching_engine_osaka` | 1.49× | 1.14× |
+| `curve_stableswap` (45-workload suite) | 0.78× | 0.40× |
+| `curve_3pool` (45-workload suite) | 1.10× | 0.72× |
+| `loop_staticcall` (45-workload suite) | 0.91× | 0.90× |
+
+A paired test of the regional compiler measured cold `ctl_jump_table_2048` at 62.89 µs when it compiled the loop header and join separately, and 16.12 µs when it linked the small set of distant targets together. Zig took 14.64 µs in that container. The overall cold fleet scores were 1.016× and 1.018× respectively. Cloudflare job `03eb2f23df9ce08c0d8b9dc2`.
 
 | Verification | Stable 1.100.1 | Nightly 1.102.0, tail calls | Nightly, tail calls and PGO |
 |---|---:|---:|---:|
@@ -30,13 +32,13 @@ The PGO build exceeded Zig in both modes and fell short of the 1.15× target. Bo
 | EEST v21.0.3, three tiering paths | 66,652/66,652 | 66,652/66,652 | 66,652/66,652 |
 | Zig success, gas and output on 45 workloads × 2 modes | 90/90 | 90/90 | 90/90 |
 | Canonical trace and cold/warm profile checks | 4/4 | 4/4 | 4/4 |
-| 45-workload warm speedup | 0.705× | 0.822× | 0.937× |
-| 45-workload cold speedup | 0.733× | 0.885× | 0.975× |
-| Cloudflare job | `1cd48ee1a63af75b3316155a` | `6858767d1b6fb4223d7f886a` | `fd323dec35f916f1dcdd5809` |
+| 45-workload warm speedup | 0.685× | 0.862× | 0.881× |
+| 45-workload cold speedup | 0.756× | 0.919× | 0.948× |
+| Cloudflare job | `51de6efed96f81898326688a` | `4f88f346e355756fdaba3062` | `e4e887510059afe61c87e6e8` |
 
 The 45-workload speedups are equal-weight geometric means. The PGO training set overlaps this suite. Per-workload paired medians and sample counts are in [benchmarks/results.jsonl](benchmarks/results.jsonl).
 
-Rust and C++23 matched on step number, PC, opcode, gas, depth, stack, memory size, refund and final receipt for `counter` (54 steps), `loop_staticcall` (6,920), `deep_call_revert` (1,316) and a direct SHA-256 precompile (zero EVM steps). The Rust checks also compared opcode and trigram frequencies against a de-fused trace. File and stdout destinations produced the same records, excluding elapsed times. Cloudflare job `da04dae2de94be3976d5915c`.
+Rust and C++23 matched on step number, PC, opcode, gas, depth, stack, memory size, refund and final receipt for `counter` (54 steps), `loop_staticcall` (6,920), `deep_call_revert` (1,316) and a direct SHA-256 precompile (zero EVM steps). The Rust checks also compared opcode and trigram frequencies against a de-fused trace. File and stdout destinations produced the same records, excluding elapsed times. Cloudflare job `469d47d817323d2860b01592`.
 
 To reproduce the PGO build and fleet measurement inside Cloudflare, run the following command.
 
